@@ -1,9 +1,9 @@
 /*
   ==============================================================================
 
-    SpectrogramComponent.h
-    Created: 28 Feb 2026 12:00:00pm
-    Author:  Latho
+	SpectrogramComponent.h
+	Created: 28 Feb 2026 12:00:00pm
+	Author:  Latho
 
   ==============================================================================
 */
@@ -29,9 +29,7 @@ public:
 	{
 		g.fillAll(juce::Colours::black);
 
-		const juce::ScopedLock lock(pathCreationLock);
-
-		// Draw the spectrogram image
+		// Draw the spectrogram image (no lock needed - only timer writes to it)
 		if (spectrogramImage.isValid())
 		{
 			g.drawImage(spectrogramImage, getLocalBounds().toFloat());
@@ -41,15 +39,23 @@ public:
 		auto width = getWidth();
 		auto height = getHeight();
 
-		if (!amplitudeHistory.empty())
+		// Read from lock-free buffer
+		int readPos = amplitudeReadPos.load(std::memory_order_acquire);
+		int writePos = amplitudeWritePos.load(std::memory_order_acquire);
+		int available = (writePos - readPos + maxAmplitudeHistory) % maxAmplitudeHistory;
+
+		if (available > 0)
 		{
 			juce::Path amplitudePath;
 			bool first = true;
 
-			for (size_t i = 0; i < amplitudeHistory.size(); ++i)
+			int startX = width - available;
+			for (int i = 0; i < available; ++i)
 			{
-				auto x = width - amplitudeHistory.size() + i;
-				auto amplitude = amplitudeHistory[i];
+				int bufferIndex = (readPos + i) % maxAmplitudeHistory;
+				float amplitude = amplitudeBuffer[bufferIndex].load(std::memory_order_relaxed);
+
+				auto x = startX + i;
 				auto y = height - (amplitude * height); // 0.0 = bottom, 1.0 = top
 
 				if (first)
@@ -68,16 +74,17 @@ public:
 		}
 
 		// Draw threshold line
-		if (amplitudeThreshold > 0.0f)
+		float threshold = amplitudeThreshold.load(std::memory_order_relaxed);
+		if (threshold > 0.0f)
 		{
-			auto thresholdY = height - (amplitudeThreshold * height);
+			auto thresholdY = height - (threshold * height);
 			g.setColour(juce::Colours::red.withAlpha(0.6f));
 			g.drawLine(0.0f, (float)thresholdY, (float)width, (float)thresholdY, 2.0f);
 
 			// Draw threshold label
 			g.setColour(juce::Colours::red);
 			g.setFont(10.0f);
-			g.drawText(juce::String(amplitudeThreshold, 2), width - 50, thresholdY - 15, 45, 12, juce::Justification::right);
+			g.drawText(juce::String(threshold, 2), width - 50, thresholdY - 15, 45, 12, juce::Justification::right);
 		}
 
 		// Draw frequency labels
@@ -90,22 +97,39 @@ public:
 
 	void pushNextSampleIntoFifo(float sample) noexcept
 	{
-		// Track amplitude
+		// Track amplitude (lock-free, no allocations)
 		auto absSample = std::abs(sample);
-		if (absSample > currentAmplitude)
-			currentAmplitude = absSample;
+
+		// Simple atomic max - only update if greater (no spin loop!)
+		float currentMax = currentAmplitudeMax.load(std::memory_order_relaxed);
+		if (absSample > currentMax)
+		{
+			// Try once to update - if it fails, another thread updated it, which is fine
+			currentAmplitudeMax.compare_exchange_weak(currentMax, absSample, std::memory_order_relaxed);
+		}
 
 		if (fifoIndex == fftSize)
 		{
-			if (!nextFFTBlockReady)
+			bool expected = false;
+			if (nextFFTBlockReady.compare_exchange_strong(expected, true, std::memory_order_release))
 			{
 				juce::zeromem(fftData, sizeof(fftData));
 				std::memcpy(fftData, fifo, sizeof(fifo));
-				nextFFTBlockReady = true;
 
-				// Store amplitude for this FFT block
-				pushAmplitudeToHistory(currentAmplitude);
-				currentAmplitude = 0.0f;
+				// Store amplitude for this FFT block (lock-free)
+				float amplitudeToStore = currentAmplitudeMax.exchange(0.0f, std::memory_order_relaxed);
+
+				// Push to lock-free ring buffer
+				int writePos = amplitudeWritePos.load(std::memory_order_relaxed);
+				int nextWritePos = (writePos + 1) % maxAmplitudeHistory;
+
+				// Check if buffer is full
+				int readPos = amplitudeReadPos.load(std::memory_order_acquire);
+				if (nextWritePos != readPos)
+				{
+					amplitudeBuffer[writePos].store(amplitudeToStore, std::memory_order_relaxed);
+					amplitudeWritePos.store(nextWritePos, std::memory_order_release);
+				}
 			}
 
 			fifoIndex = 0;
@@ -116,17 +140,22 @@ public:
 
 	void setAmplitudeThreshold(float threshold)
 	{
-		amplitudeThreshold = juce::jlimit(0.0f, 1.0f, threshold);
+		amplitudeThreshold.store(juce::jlimit(0.0f, 1.0f, threshold), std::memory_order_relaxed);
 	}
 
 	float getAmplitudeThreshold() const
 	{
-		return amplitudeThreshold;
+		return amplitudeThreshold.load(std::memory_order_relaxed);
 	}
 
 	float getCurrentAmplitude() const
 	{
-		return !amplitudeHistory.empty() ? amplitudeHistory.back() : 0.0f;
+		int writePos = amplitudeWritePos.load(std::memory_order_acquire);
+		if (writePos == 0)
+			return 0.0f;
+
+		int lastPos = (writePos - 1 + maxAmplitudeHistory) % maxAmplitudeHistory;
+		return amplitudeBuffer[lastPos].load(std::memory_order_relaxed);
 	}
 
 	void setSampleRate(double newSampleRate)
@@ -137,12 +166,9 @@ public:
 
 	void drawNextFrameOfSpectrogram()
 	{
-		const juce::ScopedLock lock(pathCreationLock);
-
-
+		// No lock needed - only called from timer thread
 
 		// Perform FFT
-		// Don't skip FFT blocks when stretching time
 		if (++decimationCounter >= decimationFactor)
 		{
 			forwardFFT.performFrequencyOnlyForwardTransform(fftData);
@@ -162,55 +188,57 @@ public:
 			spectrogramImage = juce::Image(juce::Image::RGB, width, height, true);
 		}
 
-		// Shift image left by timeStretch pixels (each FFT gets this many pixels)
-		spectrogramImage.moveImageSection(0, 0, timeStretch, 0, width - timeStretch, height);
+		// Shift image left by timeStretch pixels
+		int stretch = currentTimeStretch.load(std::memory_order_relaxed);
+		spectrogramImage.moveImageSection(0, 0, stretch, 0, width - stretch, height);
 
-		// Calculate and draw ALL new columns (fill the gap created by timeStretch)
+		// Calculate and draw new columns
 		auto maxLevel = juce::FloatVectorOperations::findMinAndMax(fftData + minBin, maxBin - minBin);
 
 		for (int y = 0; y < height; ++y)
 		{
 			// Map y position to FFT bin (500 Hz to 8000 Hz range)
-			// Invert y so high frequencies are at top
 			auto invertedY = height - 1 - y;
 			auto proportion = (float)invertedY / (float)height;
 
-			// Apply logarithmic scaling for better frequency perception
+			// Apply logarithmic scaling
 			auto logProportion = std::exp(std::log(proportion) * 0.5f);
 
-			// Map to our frequency range
+			// Map to frequency range
 			auto fftDataIndex = minBin + (int)(logProportion * (maxBin - minBin));
 			fftDataIndex = juce::jlimit(minBin, maxBin - 1, fftDataIndex);
 
 			auto level = juce::jmap(fftData[fftDataIndex], 0.0f, juce::jmax(maxLevel.getEnd(), 1e-5f), 0.0f, 1.0f);
 			auto colour = juce::Colour::fromHSV(level * 0.7f, 0.9f, level, 1.0f);
 
-			// Fill all columns for this FFT block (stretch in time)
-			for (int x = 0; x < timeStretch; ++x)
+			// Fill columns for time stretch
+			for (int x = 0; x < stretch; ++x)
 			{
 				spectrogramImage.setPixelAt(width - 1 - x, y, colour);
 			}
+		}
+
+		// Advance read position to keep amplitude history in sync
+		int readPos = amplitudeReadPos.load(std::memory_order_acquire);
+		int writePos = amplitudeWritePos.load(std::memory_order_acquire);
+		int available = (writePos - readPos + maxAmplitudeHistory) % maxAmplitudeHistory;
+
+		// Keep only what fits on screen
+		if (available > width)
+		{
+			int toRemove = available - width;
+			amplitudeReadPos.store((readPos + toRemove) % maxAmplitudeHistory, std::memory_order_release);
 		}
 	}
 
 	void setScrollSpeed(int speed)
 	{
-		// Legacy support - maps to time stretch
 		setTimeStretch(speed);
 	}
 
 	void setTimeStretch(int pixelsPerFFT)
 	{
-		const juce::ScopedLock lock(pathCreationLock);
-
-		if (timeStretch != pixelsPerFFT)
-		{
-			timeStretch = juce::jlimit(1, 5, pixelsPerFFT);
-			// Clear amplitude history when changing stretch so it rebuilds at new rate
-			amplitudeHistory.clear();
-		}
-
-		// Reduce decimation when stretching to maintain smooth appearance
+		currentTimeStretch.store(juce::jlimit(1, 5, pixelsPerFFT), std::memory_order_relaxed);
 		decimationFactor = 1; // Process every FFT block
 	}
 
@@ -221,16 +249,17 @@ public:
 
 	void reset()
 	{
-		const juce::ScopedLock lock(pathCreationLock);
-
-		// Clear all buffers and state
+		// Called from UI thread - safe to modify state
 		juce::zeromem(fifo, sizeof(fifo));
 		juce::zeromem(fftData, sizeof(fftData));
 		fifoIndex = 0;
-		nextFFTBlockReady = false;
+		nextFFTBlockReady.store(false, std::memory_order_release);
 		decimationCounter = 0;
-		currentAmplitude = 0.0f;
-		amplitudeHistory.clear();
+		currentAmplitudeMax.store(0.0f, std::memory_order_relaxed);
+
+		// Reset amplitude buffer
+		amplitudeReadPos.store(0, std::memory_order_release);
+		amplitudeWritePos.store(0, std::memory_order_release);
 
 		// Clear the spectrogram image
 		if (spectrogramImage.isValid())
@@ -242,31 +271,11 @@ public:
 private:
 	void timerCallback() override
 	{
-		if (nextFFTBlockReady)
+		bool expected = true;
+		if (nextFFTBlockReady.compare_exchange_strong(expected, false, std::memory_order_acquire))
 		{
 			drawNextFrameOfSpectrogram();
-			nextFFTBlockReady = false;
 			repaint();
-		}
-	}
-
-	void pushAmplitudeToHistory(float amplitude)
-	{
-		const juce::ScopedLock lock(pathCreationLock);
-
-		// Push amplitude value multiple times to match timeStretch
-		// This keeps the amplitude envelope synchronized with the spectrogram
-		for (int i = 0; i < timeStretch; ++i)
-		{
-			amplitudeHistory.push_back(amplitude);
-		}
-
-		// Keep history size matching screen width
-		auto maxSize = getWidth();
-		if (maxSize > 0 && (int)amplitudeHistory.size() > maxSize)
-		{
-			amplitudeHistory.erase(amplitudeHistory.begin(), 
-								   amplitudeHistory.begin() + (amplitudeHistory.size() - maxSize));
 		}
 	}
 
@@ -274,14 +283,11 @@ private:
 	{
 		if (sampleRate > 0.0)
 		{
-			// Calculate FFT bin indices for 500 Hz and 8000 Hz
-			// Frequency per bin = sampleRate / fftSize
 			auto frequencyPerBin = sampleRate / (double)fftSize;
 
 			minBin = (int)(minFrequency / frequencyPerBin);
 			maxBin = (int)(maxFrequency / frequencyPerBin);
 
-			// Clamp to valid range
 			minBin = juce::jlimit(0, fftSize / 2, minBin);
 			maxBin = juce::jlimit(minBin + 1, fftSize / 2, maxBin);
 		}
@@ -291,30 +297,30 @@ private:
 	static constexpr auto fftSize = 1 << fftOrder;
 	static constexpr double minFrequency = 500.0;
 	static constexpr double maxFrequency = 8000.0;
+	static constexpr int maxAmplitudeHistory = 4096; // Ring buffer size
 
 	juce::dsp::FFT forwardFFT{ fftOrder };
 	juce::Image spectrogramImage;
 
-	float fifo[fftSize];
-	float fftData[2 * fftSize];
+	float fifo[fftSize]{};
+	float fftData[2 * fftSize]{};
 	int fifoIndex = 0;
-	bool nextFFTBlockReady = false;
+	std::atomic<bool> nextFFTBlockReady{ false };
 
-	int scrollSpeed = 2;          // Legacy - now use timeStretch
-	int timeStretch = 1;          // How many pixels each FFT block occupies
-	int decimationFactor = 1;     // Skip this many FFT blocks before updating
+	std::atomic<int> currentTimeStretch{ 1 };
+	int decimationFactor = 1;
 	int decimationCounter = 0;
 
 	double sampleRate = 48000.0;
 	int minBin = 0;
 	int maxBin = fftSize / 2;
 
-	// Amplitude tracking
-	std::vector<float> amplitudeHistory;
-	float currentAmplitude = 0.0f;
-	float amplitudeThreshold = 0.0f;
-
-	juce::CriticalSection pathCreationLock;
+	// Lock-free amplitude tracking using ring buffer
+	std::array<std::atomic<float>, maxAmplitudeHistory> amplitudeBuffer;
+	std::atomic<int> amplitudeWritePos{ 0 };
+	std::atomic<int> amplitudeReadPos{ 0 };
+	std::atomic<float> currentAmplitudeMax{ 0.0f };
+	std::atomic<float> amplitudeThreshold{ 0.0f };
 
 	JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SpectrogramComponent)
 };

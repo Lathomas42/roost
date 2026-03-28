@@ -19,6 +19,7 @@ public:
 	virtual void audioDataReceived(int channelNumber, const float* data, int numSamples) = 0;
 	virtual void microphoneStarted(double sampleRate, int blockSize) {}
 	virtual void microphoneStopped() {}
+	virtual void microphoneError(const juce::String& errorMessage) {}
 };
 
 class Microphone : public juce::AudioIODeviceCallback
@@ -33,6 +34,7 @@ public:
 	int getNumActiveChannels() const { return numActiveChannels; }
 	double getSampleRate() const { return currentSampleRate; }
 	int getBlockSize() const { return currentBlockSize; }
+	uint64_t getCallbackCounter() const { return callbackCounter.load(std::memory_order_relaxed); }
 
 	void audioDeviceIOCallbackWithContext(const float* const* inputChannelData,
 		int numInputChannels,
@@ -43,6 +45,7 @@ public:
 
 	void audioDeviceAboutToStart(juce::AudioIODevice* device) override;
 	void audioDeviceStopped() override;
+	void audioDeviceError(const juce::String& errorMessage) override;
 
 private:
 	struct ListenerInfo
@@ -57,6 +60,13 @@ private:
 	int numActiveChannels = 0;
 	double currentSampleRate = 0.0;
 	int currentBlockSize = 0;
+
+	// Watchdog for detecting frozen audio
+	std::atomic<uint64_t> callbackCounter{ 0 };
+	std::atomic<uint64_t> lastCallbackCount{ 0 };
+	juce::Time lastCallbackTime;
+
+	void checkForFrozenAudio();
 
 	JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(Microphone)
 };

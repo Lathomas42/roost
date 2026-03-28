@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<JUCERPROJECT id="hmQJyk" name="JUCERecorder" projectType="guiapp" useAppConfig="0"
+              addUsingNamespaceToJuceHeader="0" jucerFormatVersion="1">
+  <MAINGROUP id="ACJJ8y" name="JUCERecorder">
+    <GROUP id="{D3A7D7C8-50DD-42CB-6731-31E9E9252FD2}" name="Source">
+      <FILE id="Q1FcQt" name="SoundDetector.cpp" compile="1" resource="0"
+            file="Source/SoundDetector.cpp"/>
+      <FILE id="zRm58v" name="SoundDetector.h" compile="0" resource="0" file="Source/SoundDetector.h"/>
+      <FILE id="sRpJ0u" name="LevelMeter.h" compile="0" resource="0" file="Source/LevelMeter.h"/>
+      <FILE id="w0ggDS" name="SpectrogramComponent.h" compile="0" resource="0"
+            file="Source/SpectrogramComponent.h"/>
+      <FILE id="YpRTgi" name="Track.cpp" compile="1" resource="0" file="Source/Track.cpp"/>
+      <FILE id="oKfiLk" name="Track.h" compile="0" resource="0" file="Source/Track.h"/>
+      <FILE id="CSO7pV" name="Microphone.cpp" compile="1" resource="0" file="Source/Microphone.cpp"/>
+      <FILE id="jaUkZs" name="Microphone.h" compile="0" resource="0" file="Source/Microphone.h"/>
+      <FILE id="GtvmFt" name="Main.cpp" compile="1" resource="0" file="Source/Main.cpp"/>
+      <FILE id="bp1h5p" name="MainComponent.h" compile="0" resource="0" file="Source/MainComponent.h"/>
+      <FILE id="EYGH7t" name="MainComponent.cpp" compile="1" resource="0"
+            file="Source/MainComponent.cpp"/>
+    </GROUP>
+  </MAINGROUP>
+  <MODULES>
+    <MODULE id="juce_audio_basics" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
+    <MODULE id="juce_audio_devices" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
+    <MODULE id="juce_audio_formats" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
+    <MODULE id="juce_audio_processors" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
+    <MODULE id="juce_audio_processors_headless" showAllCode="1" useLocalCopy="0"
+            useGlobalPath="0"/>
+    <MODULE id="juce_audio_utils" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
+    <MODULE id="juce_core" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
+    <MODULE id="juce_data_structures" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
+    <MODULE id="juce_dsp" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
+    <MODULE id="juce_events" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
+    <MODULE id="juce_graphics" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
+    <MODULE id="juce_gui_basics" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
+    <MODULE id="juce_gui_extra" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
+    <MODULE id="juce_video" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
+  </MODULES>
+  <JUCEOPTIONS JUCE_STRICT_REFCOUNTEDPOINTER="1" JUCE_ASIO="1" JUCE_WASAPI="1"
+               JUCE_DIRECTSOUND="1"/>
+  <EXPORTFORMATS>
+    <LINUX_MAKE targetFolder="Builds/LinuxMakefile">
+      <CONFIGURATIONS>
+        <CONFIGURATION isDebug="1" name="Debug" targetName="JUCERecorder"/>
+        <CONFIGURATION isDebug="0" name="Release" targetName="JUCERecorder"/>
+      </CONFIGURATIONS>
+      <MODULEPATHS>
+        <MODULEPATH id="juce_audio_basics" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+        <MODULEPATH id="juce_audio_devices" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+        <MODULEPATH id="juce_audio_formats" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+        <MODULEPATH id="juce_audio_processors" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+        <MODULEPATH id="juce_audio_utils" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+        <MODULEPATH id="juce_core" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+        <MODULEPATH id="juce_data_structures" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+        <MODULEPATH id="juce_dsp" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+        <MODULEPATH id="juce_events" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+        <MODULEPATH id="juce_graphics" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+        <MODULEPATH id="juce_gui_basics" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+        <MODULEPATH id="juce_gui_extra" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+        <MODULEPATH id="juce_video" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+        <MODULEPATH id="juce_audio_processors_headless" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+      </MODULEPATHS>
+    </LINUX_MAKE>
+    <VS2026 targetFolder="Builds/VisualStudio2026">
+      <CONFIGURATIONS>
+        <CONFIGURATION isDebug="1" name="Debug" targetName="JUCERecorder"/>
+        <CONFIGURATION isDebug="0" name="Release" targetName="JUCERecorder"/>
+      </CONFIGURATIONS>
+      <MODULEPATHS>
+        <MODULEPATH id="juce_audio_basics" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+        <MODULEPATH id="juce_audio_devices" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+        <MODULEPATH id="juce_audio_formats" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+        <MODULEPATH id="juce_audio_processors" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+        <MODULEPATH id="juce_audio_utils" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+        <MODULEPATH id="juce_core" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+        <MODULEPATH id="juce_data_structures" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+        <MODULEPATH id="juce_dsp" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+        <MODULEPATH id="juce_events" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+        <MODULEPATH id="juce_graphics" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+        <MODULEPATH id="juce_gui_basics" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+        <MODULEPATH id="juce_gui_extra" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+        <MODULEPATH id="juce_video" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+        <MODULEPATH id="juce_audio_processors_headless" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
+      </MODULEPATHS>
+    </VS2026>
+  </EXPORTFORMATS>
+</JUCERPROJECT>
