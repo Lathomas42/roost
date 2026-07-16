@@ -324,9 +324,10 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
 
     // Try to acquire lock, but skip recording if contended
     juce::ScopedTryLock tryLock(recordingLock);
-    if (!tryLock.isLocked())
+    if (!tryLock.isLocked()) {
+        DBG("Track " + juce::String(channelNumber) + " SKIPPING BECAUSE RECORD LOCK!");
         return; // Skip this buffer if we can't get lock immediately
-
+    }
     // Armed mode - threshold-triggered recording
     if (armed)
     {
@@ -415,8 +416,8 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
                 if (preRollPending)
                 {
                     const float* channelData[1] = { orderedPreRollBuffer.getReadPointer(0) };
-                    activeWriter.load()->write(channelData, preRollPendingSamples);
 
+                    activeWriter.load()->write(channelData, preRollPendingSamples);
                     DBG("Track " + juce::String(channelNumber) + " wrote pre-roll: " + 
                         juce::String(preRollPendingSamples) + " samples (" + 
                         juce::String(preRollPendingSamples / currentSampleRate, 3) + "s)");
@@ -428,6 +429,7 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
                 // Write current samples
                 const float* channelData[1] = { samples };
                 activeWriter.load()->write(channelData, numSamples);
+
                 recordedSamples += numSamples;
             }
             else
@@ -732,8 +734,8 @@ void Track::startRecordingToFile()
         {
             fileStream.release(); // Writer now owns the stream
 
-            // Create threaded writer (32KB FIFO buffer)
-            threadedWriter.reset(new juce::AudioFormatWriter::ThreadedWriter(writer, backgroundThread, 32768));
+            // Create threaded writer with as much buffer space as our preroll buffer
+            threadedWriter.reset(new juce::AudioFormatWriter::ThreadedWriter(writer, backgroundThread, currentSampleRate * 10));
 
             // Activate the writer
             const juce::ScopedLock sl(writerLock);
