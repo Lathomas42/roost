@@ -46,31 +46,68 @@ public:
 
 		if (available > 0)
 		{
-			juce::Path amplitudePath;
-			bool first = true;
-
 			int startX = width - available;
-			for (int i = 0; i < available; ++i)
+
+			// Detector-state shading: translucent bands behind the traces showing
+			// when the detector was a candidate (fired, not yet confirmed) vs.
+			// actually recording - so the confirmation gate is visible live,
+			// not just inferable from the status label.
 			{
-				int bufferIndex = (readPos + i) % maxAmplitudeHistory;
-				float amplitude = amplitudeBuffer[bufferIndex].load(std::memory_order_relaxed);
-
-				auto x = startX + i;
-				auto y = height - (amplitude * height); // 0.0 = bottom, 1.0 = top
-
-				if (first)
+				int runStart = 0;
+				int runState = detectorStateBuffer[readPos].load(std::memory_order_relaxed);
+				for (int i = 1; i <= available; ++i)
 				{
-					amplitudePath.startNewSubPath((float)x, (float)y);
-					first = false;
-				}
-				else
-				{
-					amplitudePath.lineTo((float)x, (float)y);
+					int state = (i < available)
+						? detectorStateBuffer[(readPos + i) % maxAmplitudeHistory].load(std::memory_order_relaxed)
+						: -1; // sentinel: forces the final run to flush below
+					if (state != runState)
+					{
+						if (runState == 1)
+							g.setColour(juce::Colours::yellow.withAlpha(0.18f));
+						else if (runState == 2)
+							g.setColour(juce::Colours::limegreen.withAlpha(0.18f));
+
+						if (runState != 0)
+							g.fillRect((float)(startX + runStart), 0.0f, (float)(i - runStart), (float)height);
+
+						runStart = i;
+						runState = state;
+					}
 				}
 			}
 
-			g.setColour(juce::Colours::lime.withAlpha(0.8f));
-			g.strokePath(amplitudePath, juce::PathStrokeType(1.5f));
+			// Draws one scrolling trace from a ring buffer, in lockstep with the
+			// spectrogram image and the other traces (all share readPos/available).
+			auto strokeTrace = [&](auto&& sampleAt, juce::Colour colour, float thickness)
+			{
+				juce::Path path;
+				bool first = true;
+				for (int i = 0; i < available; ++i)
+				{
+					float value = sampleAt((readPos + i) % maxAmplitudeHistory);
+					auto x = (float)(startX + i);
+					auto y = (float)height - (value * (float)height); // 0.0 = bottom, 1.0 = top
+
+					if (first) { path.startNewSubPath(x, y); first = false; }
+					else path.lineTo(x, y);
+				}
+				g.setColour(colour);
+				g.strokePath(path, juce::PathStrokeType(thickness));
+			};
+
+			// Adaptive effective threshold - the live decision boundary (moves as
+			// the noise floor is tracked), drawn under the traces it gates.
+			strokeTrace([this](int idx) { return effectiveThresholdBuffer[idx].load(std::memory_order_relaxed); },
+						juce::Colours::orange.withAlpha(0.8f), 1.2f);
+
+			// Detector envelope - what the (band-limited) detector actually sees,
+			// as distinct from the raw broadband amplitude below.
+			strokeTrace([this](int idx) { return envelopeBuffer[idx].load(std::memory_order_relaxed); },
+						juce::Colours::cyan.withAlpha(0.9f), 1.5f);
+
+			// Raw amplitude (unchanged, drawn last/on top - the original trace).
+			strokeTrace([this](int idx) { return amplitudeBuffer[idx].load(std::memory_order_relaxed); },
+						juce::Colours::lime.withAlpha(0.8f), 1.5f);
 		}
 
 		// Draw threshold line
@@ -128,6 +165,13 @@ public:
 				if (nextWritePos != readPos)
 				{
 					amplitudeBuffer[writePos].store(amplitudeToStore, std::memory_order_relaxed);
+
+					// Sampled at the same rate/index as amplitude, so all four
+					// traces stay in lockstep with no separate bookkeeping.
+					envelopeBuffer[writePos].store(currentEnvelopeValue.load(std::memory_order_relaxed), std::memory_order_relaxed);
+					effectiveThresholdBuffer[writePos].store(currentEffectiveThreshold.load(std::memory_order_relaxed), std::memory_order_relaxed);
+					detectorStateBuffer[writePos].store(currentDetectorState.load(std::memory_order_relaxed), std::memory_order_relaxed);
+
 					amplitudeWritePos.store(nextWritePos, std::memory_order_release);
 				}
 			}
@@ -146,6 +190,18 @@ public:
 	float getAmplitudeThreshold() const
 	{
 		return amplitudeThreshold.load(std::memory_order_relaxed);
+	}
+
+	// Detector state: 0 = idle/waiting, 1 = candidate (detector fired, not yet
+	// confirmed), 2 = confirmed/recording. Call once per audio block from
+	// Track (any thread - lock-free) with the SoundDetector's own live envelope
+	// and effective (adaptive) threshold, so the scrolling display can show
+	// exactly what the detector is seeing, not just the raw waveform.
+	void updateDetectorState(float envelopeValue, float effectiveThreshold, int state) noexcept
+	{
+		currentEnvelopeValue.store(envelopeValue, std::memory_order_relaxed);
+		currentEffectiveThreshold.store(effectiveThreshold, std::memory_order_relaxed);
+		currentDetectorState.store(state, std::memory_order_relaxed);
 	}
 
 	float getCurrentAmplitude() const
@@ -260,6 +316,9 @@ public:
 		// Reset amplitude buffer
 		amplitudeReadPos.store(0, std::memory_order_release);
 		amplitudeWritePos.store(0, std::memory_order_release);
+		currentEnvelopeValue.store(0.0f, std::memory_order_relaxed);
+		currentEffectiveThreshold.store(0.0f, std::memory_order_relaxed);
+		currentDetectorState.store(0, std::memory_order_relaxed);
 
 		// Clear the spectrogram image
 		if (spectrogramImage.isValid())
@@ -321,6 +380,17 @@ private:
 	std::atomic<int> amplitudeReadPos{ 0 };
 	std::atomic<float> currentAmplitudeMax{ 0.0f };
 	std::atomic<float> amplitudeThreshold{ 0.0f };
+
+	// Detector overlay: envelope/effective-threshold/state traces, sampled into
+	// these parallel ring buffers at the same index as amplitudeBuffer (see
+	// pushNextSampleIntoFifo) so all four scroll together with no extra
+	// read/write-position bookkeeping.
+	std::array<std::atomic<float>, maxAmplitudeHistory> envelopeBuffer;
+	std::array<std::atomic<float>, maxAmplitudeHistory> effectiveThresholdBuffer;
+	std::array<std::atomic<int>, maxAmplitudeHistory> detectorStateBuffer;
+	std::atomic<float> currentEnvelopeValue{ 0.0f };
+	std::atomic<float> currentEffectiveThreshold{ 0.0f };
+	std::atomic<int> currentDetectorState{ 0 };
 
 	JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SpectrogramComponent)
 };

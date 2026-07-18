@@ -578,6 +578,11 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
                     statusLabel.setText("Armed - waiting for trigger...", juce::dontSendNotification);
                 });
             }
+
+            // Idle for display purposes during cooldown (no detection runs here).
+            spectrogram.updateDetectorState(soundDetector.getEnvelopeValue(),
+                                             soundDetector.getEffectiveThreshold(), 0);
+
             // Skip detection and recording during cooldown
             return;
         }
@@ -796,6 +801,15 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
                 silenceStartSample = 0; // Reset silence marker
             }
         }
+
+        // Feed the live detector signals to the spectrogram overlay (envelope,
+        // adaptive threshold, and candidate/confirmed state) so the
+        // confirmation gate is visible on the scrolling display, not just
+        // inferable from the status text.
+        int detectorStateForDisplay = recording ? 2 : (candidate ? 1 : 0);
+        spectrogram.updateDetectorState(soundDetector.getEnvelopeValue(),
+                                         soundDetector.getEffectiveThreshold(),
+                                         detectorStateForDisplay);
     }
     // Manual recording mode
     else if (recording)
