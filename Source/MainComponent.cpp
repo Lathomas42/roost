@@ -33,6 +33,9 @@ MainComponent::MainComponent()
 	addAndMakeVisible(audioSettingsButton);
 	audioSettingsButton.onClick = [this]() { showAudioSettings(); };
 
+	addAndMakeVisible(detectorDefaultsButton);
+	detectorDefaultsButton.onClick = [this]() { showDetectorDefaults(); };
+
 	addAndMakeVisible(addTrackButton);
 	addTrackButton.onClick = [this]() { addTrack(); };
 
@@ -92,10 +95,21 @@ void MainComponent::addTrack()
 {
 	int channelNum = tracks.size();
 	auto* track = new Track(microphone, channelNum);
-	track->setSize(760, track->getPreferredHeight());
-	track->setRecordingFolder(recordingFolder);
 	track->onRemoveRequested = [this, track]() { removeTrack(track); };
 	track->onHeightChanged = [this]() { resized(); };
+
+	// Seed from the shared detector-defaults template so new boxes start
+	// already-tuned instead of at hardcoded factory defaults.
+	track->setThresholdValue(detectorDefaults.threshold);
+	track->setPreRollValue(detectorDefaults.preRoll);
+	track->setDetectionWindowValue(detectorDefaults.detectionWindow);
+	track->setCrossingsThresholdValue(detectorDefaults.crossingsThreshold);
+	track->setConfirmValue(detectorDefaults.confirmDuration);
+	track->setSilenceValue(detectorDefaults.silenceDuration);
+	track->setAdaptiveEnabledValue(detectorDefaults.adaptive);
+
+	track->setSize(760, track->getPreferredHeight());
+	track->setRecordingFolder(recordingFolder);
 	tracks.add(track);
 	tracksContainer.addAndMakeVisible(track);
 	resized();
@@ -155,6 +169,45 @@ void MainComponent::showAudioSettings()
 	options.launchAsync();
 }
 
+void MainComponent::showDetectorDefaults()
+{
+	auto* panel = new DetectorDefaultsPanel();
+	panel->setValues(detectorDefaults);
+	panel->setSize(420, 300);
+
+	panel->onApply = [this](const DetectorDefaultsPanel::Values& v)
+	{
+		detectorDefaults = v;
+
+		// Push into every existing track. Use the "live" setters for pre-roll
+		// and confirm duration specifically - those two need to lock and resize
+		// buffers sized for the current sample rate, which only the live
+		// setters (not the XML-load-time "Value" setters) do.
+		for (auto* track : tracks)
+		{
+			track->setThresholdValue(v.threshold);
+			track->setPreRollDuration(v.preRoll);
+			track->setDetectionWindowValue(v.detectionWindow);
+			track->setCrossingsThresholdValue(v.crossingsThreshold);
+			track->setConfirmDuration(v.confirmDuration);
+			track->setSilenceValue(v.silenceDuration);
+			track->setAdaptiveEnabledValue(v.adaptive);
+		}
+
+		saveSettings();
+	};
+
+	juce::DialogWindow::LaunchOptions options;
+	options.content.setOwned(panel);
+	options.dialogTitle = "Detector Defaults";
+	options.dialogBackgroundColour = getLookAndFeel().findColour(juce::ResizableWindow::backgroundColourId);
+	options.escapeKeyTriggersCloseButton = true;
+	options.useNativeTitleBar = true;
+	options.resizable = false;
+
+	options.launchAsync();
+}
+
 //==============================================================================
 void MainComponent::paint (juce::Graphics& g)
 {
@@ -168,6 +221,7 @@ void MainComponent::resized()
 	// First row: primary controls
 	auto topBar = bounds.removeFromTop(34);
 	audioSettingsButton.setBounds(topBar.removeFromLeft(120).reduced(3));
+	detectorDefaultsButton.setBounds(topBar.removeFromLeft(140).reduced(3));
 	addTrackButton.setBounds(topBar.removeFromLeft(90).reduced(3));
 	recordingFolderButton.setBounds(topBar.removeFromLeft(150).reduced(3));
 	armAllButton.setBounds(topBar.removeFromLeft(80).reduced(3));
@@ -239,6 +293,16 @@ void MainComponent::saveSettings()
 		xml->setAttribute("recordingFolder", recordingFolder.getFullPathName());
 	}
 
+	// Save the shared detector-defaults template (used to seed newly added tracks)
+	auto* defaultsElement = xml->createNewChildElement("DetectorDefaults");
+	defaultsElement->setAttribute("threshold", detectorDefaults.threshold);
+	defaultsElement->setAttribute("preRoll", detectorDefaults.preRoll);
+	defaultsElement->setAttribute("detectionWindow", detectorDefaults.detectionWindow);
+	defaultsElement->setAttribute("crossingsThreshold", detectorDefaults.crossingsThreshold);
+	defaultsElement->setAttribute("confirmDuration", detectorDefaults.confirmDuration);
+	defaultsElement->setAttribute("silenceDuration", detectorDefaults.silenceDuration);
+	defaultsElement->setAttribute("adaptive", detectorDefaults.adaptive);
+
 	// Save tracks
 	auto* tracksElement = xml->createNewChildElement("Tracks");
 	tracksElement->setAttribute("count", tracks.size());
@@ -291,6 +355,18 @@ void MainComponent::loadSettings()
 		juce::String error = deviceManager.initialise(64, 0, deviceState, true, {}, nullptr);
 		if (error.isNotEmpty())
 			juce::Logger::writeToLog("Error loading audio device: " + error);
+	}
+
+	// Load the shared detector-defaults template
+	if (auto* defaultsElement = xml->getChildByName("DetectorDefaults"))
+	{
+		detectorDefaults.threshold = (float)defaultsElement->getDoubleAttribute("threshold", 0.1);
+		detectorDefaults.preRoll = (float)defaultsElement->getDoubleAttribute("preRoll", 0.5);
+		detectorDefaults.detectionWindow = (float)defaultsElement->getDoubleAttribute("detectionWindow", SoundDetector::DEFAULT_DETECTION_WINDOW);
+		detectorDefaults.crossingsThreshold = defaultsElement->getIntAttribute("crossingsThreshold", SoundDetector::DEFAULT_CROSSINGS_THRESHOLD);
+		detectorDefaults.confirmDuration = (float)defaultsElement->getDoubleAttribute("confirmDuration", 0.25);
+		detectorDefaults.silenceDuration = (float)defaultsElement->getDoubleAttribute("silenceDuration", 0.3);
+		detectorDefaults.adaptive = defaultsElement->getBoolAttribute("adaptive", true);
 	}
 
 	// Load recording folder

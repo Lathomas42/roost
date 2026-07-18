@@ -4,6 +4,7 @@
 #include "Microphone.h"
 #include "Track.h"
 #include "SoundDetector.h"
+#include "DetectorDefaultsPanel.h"
 
 //==============================================================================
 /*
@@ -28,6 +29,7 @@ private:
 	void addTrack();
 	void removeTrack(Track* track);
 	void showAudioSettings();
+	void showDetectorDefaults();
 	void showRecordingFolderDialog();
 	void armAll();
 	void disarmAll();
@@ -42,6 +44,7 @@ private:
 	Microphone microphone;
 
 	juce::TextButton audioSettingsButton{ "Audio Settings" };
+	juce::TextButton detectorDefaultsButton{ "Detector Defaults..." };
 	juce::TextButton addTrackButton{ "Add Track" };
 	juce::TextButton recordingFolderButton{ "Set Recording Folder" };
 	juce::TextButton armAllButton{ "Arm All" };
@@ -51,6 +54,11 @@ private:
 	juce::Label audioStatusLabel{ {}, "" };
 
 	juce::File recordingFolder;
+
+	// Shared template for detector settings: seeds newly added tracks, and can
+	// be pushed into every existing track via the "Apply to All Tracks" button
+	// in the Detector Defaults dialog. Persisted across restarts.
+	DetectorDefaultsPanel::Values detectorDefaults;
 
 	juce::OwnedArray<Track> tracks;
 	juce::Viewport tracksViewport;
