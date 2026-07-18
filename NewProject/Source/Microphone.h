@@ -61,12 +61,9 @@ private:
 	double currentSampleRate = 0.0;
 	int currentBlockSize = 0;
 
-	// Watchdog for detecting frozen audio
+	// Watchdog counter for detecting frozen audio (polled by MainComponent).
 	std::atomic<uint64_t> callbackCounter{ 0 };
-	std::atomic<uint64_t> lastCallbackCount{ 0 };
 	juce::Time lastCallbackTime;
-
-	void checkForFrozenAudio();
 
 	JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(Microphone)
 };

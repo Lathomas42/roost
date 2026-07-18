@@ -26,11 +26,16 @@ public:
 
 private:
 	void addTrack();
-	void removeTrack(int index);
+	void removeTrack(Track* track);
 	void showAudioSettings();
 	void showRecordingFolderDialog();
+	void armAll();
+	void disarmAll();
+	void stopAll();
 	void timerCallback() override;
 	void checkAudioHealth();
+	void checkDiskSpace();
+	void setAudioStatus(const juce::String& message, juce::Colour colour);
 
 	//==============================================================================
 	juce::AudioDeviceManager deviceManager;
@@ -39,7 +44,11 @@ private:
 	juce::TextButton audioSettingsButton{ "Audio Settings" };
 	juce::TextButton addTrackButton{ "Add Track" };
 	juce::TextButton recordingFolderButton{ "Set Recording Folder" };
+	juce::TextButton armAllButton{ "Arm All" };
+	juce::TextButton disarmAllButton{ "Disarm All" };
+	juce::TextButton stopAllButton{ "Stop All" };
 	juce::Label recordingFolderLabel{ {}, "No folder set" };
+	juce::Label audioStatusLabel{ {}, "" };
 
 	juce::File recordingFolder;
 
@@ -49,10 +58,22 @@ private:
 
 	juce::File settingsFile;
 
+	// Persistent log file (so unattended runs leave a record even in release builds)
+	std::unique_ptr<juce::FileLogger> fileLogger;
+
 	// Audio watchdog
 	std::atomic<int64_t> lastCallbackCount{ 0 };
 	int audioRestartAttempts = 0;
+	int watchdogTicksSinceRestart = 0;
 	static constexpr int maxRestartAttempts = 3;
+	static constexpr int backoffTicks = 30;   // after max attempts, retry ~every 30s instead of giving up
+
+	// Disk-space guard
+	int diskCheckCounter = 0;
+	bool lowDiskWarned = false;
+	static constexpr int64_t lowDiskThresholdBytes = 2LL * 1024 * 1024 * 1024; // 2 GB
+
+	static constexpr int trackHeight = 300;
 
 	JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MainComponent)
 };

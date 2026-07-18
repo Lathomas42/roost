@@ -99,9 +99,8 @@ void Microphone::audioDeviceAboutToStart(juce::AudioIODevice* device)
     currentSampleRate = device->getCurrentSampleRate();
     currentBlockSize = device->getCurrentBufferSizeSamples();
 
-    // Reset watchdog counters
+    // Reset watchdog counter
     callbackCounter = 0;
-    lastCallbackCount = 0;
     lastCallbackTime = juce::Time::getCurrentTime();
 
     DBG("Audio device starting:");
@@ -160,7 +159,6 @@ void Microphone::audioDeviceError(const juce::String& errorMessage)
     DBG("Error: " + errorMessage);
     DBG("Time: " + juce::Time::getCurrentTime().toString(true, true));
     DBG("Callbacks received: " + juce::String((int)callbackCounter.load()));
-    DBG("This means ASIO driver reported an error before dying");
 
     juce::ScopedLock lock(listenerLock);
 
@@ -175,39 +173,4 @@ void Microphone::audioDeviceError(const juce::String& errorMessage)
             DBG("Exception in microphoneError: " + juce::String(e.what()));
         }
     }
-}
-
-void Microphone::checkForFrozenAudio()
-{
-    auto currentCount = callbackCounter.load();
-    auto previousCount = lastCallbackCount.load();
-
-    // If count hasn't changed, audio might be frozen
-    if (currentCount == previousCount && previousCount > 0)
-    {
-        auto timeSinceLastCallback = juce::Time::getCurrentTime() - lastCallbackTime;
-
-        if (timeSinceLastCallback.inSeconds() > 5.0)
-        {
-            DBG("!!! WARNING: Audio callbacks may be frozen !!!");
-            DBG("  Last callback: " + juce::String(timeSinceLastCallback.inSeconds()) + " seconds ago");
-            DBG("  Callback count: " + juce::String((int)currentCount));
-
-            // Notify listeners
-            juce::ScopedLock lock(listenerLock);
-            for (const auto& listenerInfo : listeners)
-            {
-                try
-                {
-                    listenerInfo.listener->microphoneError("Audio callbacks appear to be frozen");
-                }
-                catch (const std::exception& e)
-                {
-                    DBG("Exception notifying frozen audio: " + juce::String(e.what()));
-                }
-            }
-        }
-    }
-
-    lastCallbackCount = currentCount;
 }

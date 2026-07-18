@@ -50,14 +50,18 @@ Track::Track(Microphone& mic, int channelNum)
 	armButton.setClickingTogglesState(true);
 	armButton.onClick = [this]() { toggleArmed(); };
 
+	addAndMakeVisible(removeButton);
+	removeButton.setTooltip("Remove this track");
+	removeButton.onClick = [this]() { if (onRemoveRequested) onRemoveRequested(); };
+
 	addAndMakeVisible(thresholdLabel);
 
 	addAndMakeVisible(thresholdSlider);
 	thresholdSlider.setRange(0.0, 1.0, 0.01);
 	thresholdSlider.setValue(0.1);
 	thresholdSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 50, 20);
-	thresholdSlider.onValueChange = [this]() 
-	{ 
+	thresholdSlider.onValueChange = [this]()
+	{
 		float threshold = (float)thresholdSlider.getValue();
 		setAmplitudeThreshold(threshold);
 		soundDetector.setDefaultThreshold(threshold);
@@ -79,8 +83,8 @@ Track::Track(Microphone& mic, int channelNum)
 	detectionWindowSlider.setValue(SoundDetector::DEFAULT_DETECTION_WINDOW);
 	detectionWindowSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 50, 20);
 	detectionWindowSlider.setTextValueSuffix(" s");
-	detectionWindowSlider.onValueChange = [this]() 
-	{ 
+	detectionWindowSlider.onValueChange = [this]()
+	{
 		soundDetector.setDetectionWindow((float)detectionWindowSlider.getValue());
 	};
 
@@ -90,9 +94,30 @@ Track::Track(Microphone& mic, int channelNum)
 	crossingsSlider.setRange(1, 10, 1);  // Envelope has much fewer crossings than raw audio!
 	crossingsSlider.setValue(SoundDetector::DEFAULT_CROSSINGS_THRESHOLD);
 	crossingsSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 50, 20);
-	crossingsSlider.onValueChange = [this]() 
-	{ 
+	crossingsSlider.onValueChange = [this]()
+	{
 		soundDetector.setCrossingsThreshold((int)crossingsSlider.getValue());
+	};
+
+	addAndMakeVisible(silenceLabel);
+
+	addAndMakeVisible(silenceSlider);
+	silenceSlider.setRange(0.1, 3.0, 0.1);
+	silenceSlider.setValue(silenceDuration);
+	silenceSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 50, 20);
+	silenceSlider.setTextValueSuffix(" s");
+	silenceSlider.onValueChange = [this]()
+	{
+		silenceDuration = (float)silenceSlider.getValue();
+		updateSilenceThreshold();
+	};
+
+	addAndMakeVisible(adaptiveButton);
+	adaptiveButton.setToggleState(true, juce::dontSendNotification);
+	adaptiveButton.setTooltip("Trigger relative to the running background noise floor");
+	adaptiveButton.onClick = [this]()
+	{
+		soundDetector.setAdaptiveEnabled(adaptiveButton.getToggleState());
 	};
 
 	addAndMakeVisible(levelMeter);
@@ -100,7 +125,16 @@ Track::Track(Microphone& mic, int channelNum)
 	addAndMakeVisible(spectrogram);
 
 	addAndMakeVisible(statusLabel);
-	statusLabel.setJustificationType(juce::Justification::centred);
+	statusLabel.setJustificationType(juce::Justification::centredLeft);
+
+	addAndMakeVisible(capturesLabel);
+	capturesLabel.setJustificationType(juce::Justification::centredRight);
+	capturesLabel.setColour(juce::Label::textColourId, juce::Colours::grey);
+	capturesLabel.setFont(juce::Font(12.0f));
+
+	// Push initial control values into the detector/display so a freshly created
+	// track is consistent even before audio starts.
+	applyDetectorSettings();
 }
 
 Track::~Track()
@@ -127,7 +161,10 @@ void Track::resized()
 	auto bounds = getLocalBounds().reduced(5);
 
 	auto topRow = bounds.removeFromTop(30);
+	removeButton.setBounds(topRow.removeFromRight(30));
+	topRow.removeFromRight(5);
 	spectrogramSpeedSelector.setBounds(topRow.removeFromRight(120));
+	topRow.removeFromRight(5);
 
 	trackNameLabel.setBounds(topRow.removeFromLeft(45));
 	trackNameEditor.setBounds(topRow.removeFromLeft(100));
@@ -158,7 +195,16 @@ void Track::resized()
 	crossingsSlider.setBounds(detectorRow);
 
 	bounds.removeFromTop(5);
-	statusLabel.setBounds(bounds.removeFromTop(25));
+	auto silenceRow = bounds.removeFromTop(25);
+	silenceLabel.setBounds(silenceRow.removeFromLeft(70));
+	silenceSlider.setBounds(silenceRow.removeFromLeft(130));
+	silenceRow.removeFromLeft(10);
+	adaptiveButton.setBounds(silenceRow.removeFromLeft(130));
+
+	bounds.removeFromTop(5);
+	auto statusRow = bounds.removeFromTop(25);
+	capturesLabel.setBounds(statusRow.removeFromRight(220));
+	statusLabel.setBounds(statusRow);
 
 	bounds.removeFromTop(5);
 
@@ -197,41 +243,81 @@ void Track::setPreRollDuration(float seconds)
 {
     juce::ScopedLock lock(recordingLock);
     preRollDuration = seconds;
+    recreatePreRollBuffers();
+}
 
-    // Resize pre-roll buffer when sample rate is known
-    if (currentSampleRate > 0.0)
-    {
-        int bufferSize = static_cast<int>(currentSampleRate * preRollDuration);
-        preRollBuffer.setSize(1, bufferSize);
-        preRollBuffer.clear();
+void Track::applyDetectorSettings()
+{
+    float thr = (float)thresholdSlider.getValue();
+    soundDetector.setDefaultThreshold(thr);
+    soundDetector.setDetectionWindow((float)detectionWindowSlider.getValue());
+    soundDetector.setCrossingsThreshold((int)crossingsSlider.getValue());
+    soundDetector.setAdaptiveEnabled(adaptiveButton.getToggleState());
 
-        // Allocate ordered buffer larger (pre-roll + 1 second headroom for file creation delays)
-        orderedPreRollBuffer.setSize(1, bufferSize + static_cast<int>(currentSampleRate));
-        preRollBufferIndex = 0;
-    }
+    spectrogram.setAmplitudeThreshold(thr);
+
+    silenceDuration = (float)silenceSlider.getValue();
+    updateSilenceThreshold();
+}
+
+void Track::updateSilenceThreshold()
+{
+    if (currentSampleRate > 0.0 && currentBlockSize > 0)
+        silenceThreshold = juce::jmax(1, (int)((silenceDuration * currentSampleRate) / currentBlockSize));
+}
+
+void Track::recreatePreRollBuffers()
+{
+    if (currentSampleRate <= 0.0)
+        return;
+
+    int bufferSize = (int)(currentSampleRate * preRollDuration);
+    preRollBuffer.setSize(1, bufferSize);
+    preRollBuffer.clear();
+
+    // Ordered buffer holds the pre-roll plus a bounded amount of headroom so the
+    // audio thread can keep buffering while the file is being created, without
+    // ever having to allocate.
+    int headroom = (int)(currentSampleRate * preFileHeadroomSeconds);
+    orderedPreRollBuffer.setSize(1, bufferSize + headroom);
+    orderedPreRollBuffer.clear();
+
+    preRollBufferIndex = 0;
+}
+
+void Track::noteCaptureComplete()
+{
+    ++capturesCount;
+    auto t = juce::Time::getCurrentTime();
+    capturesLabel.setText("Captured: " + juce::String(capturesCount) + "  (last " + t.formatted("%H:%M:%S") + ")",
+                          juce::dontSendNotification);
+    juce::Logger::writeToLog("Track '" + trackName + "' capture #" + juce::String(capturesCount)
+                             + " at " + t.toString(true, true));
 }
 
 void Track::toggleRecording()
 {
     if (recording)
     {
-        // Stop recording
-        juce::ScopedLock lock(recordingLock);
+        // Stop manual recording
+        double duration = 0.0;
+        {
+            juce::ScopedLock lock(recordingLock);
+            duration = currentSampleRate > 0.0 ? recordedSamples / currentSampleRate : 0.0;
+            recording = false;
+            waitingForTrigger = false;
+            recordedSamples = 0;
+        }
 
-        auto duration = recordedSamples / currentSampleRate;
+        stopRecordingToFile(); // blocking flush - done outside recordingLock
 
-        stopRecordingToFile();
-
-        recording = false;
-        waitingForTrigger = false;
-        recordedSamples = 0;
-
+        recordButton.setToggleState(false, juce::dontSendNotification);
         recordButton.setButtonText("Record");
-        recordButton.setColour(juce::TextButton::buttonColourId, 
+        recordButton.setColour(juce::TextButton::buttonColourId,
                                getLookAndFeel().findColour(juce::TextButton::buttonColourId));
-
-        statusLabel.setText("Recorded " + juce::String(duration, 2) + " seconds", 
+        statusLabel.setText("Recorded " + juce::String(duration, 2) + " seconds",
                            juce::dontSendNotification);
+        noteCaptureComplete();
     }
     else
     {
@@ -246,6 +332,7 @@ void Track::toggleRecording()
             recording = true;
             waitingForTrigger = false;
 
+            recordButton.setToggleState(true, juce::dontSendNotification);
             recordButton.setButtonText("Stop");
             recordButton.setColour(juce::TextButton::buttonColourId, juce::Colours::red);
 
@@ -256,55 +343,62 @@ void Track::toggleRecording()
 
 void Track::toggleArmed()
 {
-    juce::ScopedLock lock(recordingLock);
+    setArmed(!armed);
+}
 
-    armed = !armed;
+void Track::setArmed(bool shouldArm)
+{
+    bool needStopFile = false;
 
-    if (armed)
     {
-        // Enable armed mode
-        armButton.setColour(juce::TextButton::buttonColourId, juce::Colours::orange);
-        waitingForTrigger = true;
-        recording = false;
-        recordedSamples = 0;
-        silenceCounter = 0;
-        cooldownCounter = 0; // Reset cooldown when arming
-        preRollPending = false; // Reset pre-roll flag
+        juce::ScopedLock lock(recordingLock);
 
-        // Initialize pre-roll buffer
-        if (currentSampleRate > 0.0)
+        if (shouldArm == armed)
+            return;
+
+        armed = shouldArm;
+
+        if (armed)
         {
-            int bufferSize = static_cast<int>(currentSampleRate * preRollDuration);
-            preRollBuffer.setSize(1, bufferSize);
-            preRollBuffer.clear();
-
-            // Allocate ordered buffer larger for file creation delays
-            orderedPreRollBuffer.setSize(1, bufferSize + static_cast<int>(currentSampleRate));
-            preRollBufferIndex = 0;
-        }
-
-        statusLabel.setText("Armed - waiting for trigger...", juce::dontSendNotification);
-    }
-    else
-    {
-        // Disable armed mode
-        stopRecordingToFile();
-
-        armButton.setColour(juce::TextButton::buttonColourId, 
-                           getLookAndFeel().findColour(juce::TextButton::buttonColourId));
-        waitingForTrigger = false;
-
-        if (recording)
-        {
+            waitingForTrigger = true;
             recording = false;
-            statusLabel.setText("Recorded " + juce::String(recordedSamples / currentSampleRate, 2) + " seconds", 
-                               juce::dontSendNotification);
+            recordedSamples = 0;
+            silenceCounter = 0;
+            silenceStartSample = 0;
+            cooldownCounter = 0;
+            preRollPending = false;
+            preRollPendingSamples = 0;
+            overrunReported = false;
+
+            recreatePreRollBuffers();
+            soundDetector.clear();
         }
         else
         {
-            statusLabel.setText("Ready", juce::dontSendNotification);
+            waitingForTrigger = false;
+            recording = false;
+            needStopFile = true;
         }
     }
+
+    if (needStopFile)
+        stopRecordingToFile(); // blocking flush - outside recordingLock
+
+    // UI (called on the message thread)
+    armButton.setToggleState(armed, juce::dontSendNotification);
+    armButton.setColour(juce::TextButton::buttonColourId,
+                        armed ? juce::Colours::orange
+                              : getLookAndFeel().findColour(juce::TextButton::buttonColourId));
+    statusLabel.setText(armed ? "Armed - waiting for trigger..." : "Ready",
+                        juce::dontSendNotification);
+}
+
+void Track::stopEverything()
+{
+    if (armed)
+        setArmed(false);
+    if (recording)
+        toggleRecording();
 }
 
 void Track::audioDataReceived(int channelNum, const float* samples, int numSamples)
@@ -313,7 +407,7 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
     float sumSquares = 0.0f;
     for (int i = 0; i < numSamples; ++i)
         sumSquares += samples[i] * samples[i];
-    float rms = std::sqrt(sumSquares / numSamples);
+    float rms = numSamples > 0 ? std::sqrt(sumSquares / numSamples) : 0.0f;
 
     // Update level meter (lock-free)
     levelMeter.setLevel(rms);
@@ -324,10 +418,9 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
 
     // Try to acquire lock, but skip recording if contended
     juce::ScopedTryLock tryLock(recordingLock);
-    if (!tryLock.isLocked()) {
-        DBG("Track " + juce::String(channelNumber) + " SKIPPING BECAUSE RECORD LOCK!");
+    if (!tryLock.isLocked())
         return; // Skip this buffer if we can't get lock immediately
-    }
+
     // Armed mode - threshold-triggered recording
     if (armed)
     {
@@ -368,14 +461,11 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
             if (soundDetector.consumeDetection())
             {
                 // Sound detected! Prepare to start recording
-                DBG("Track " + juce::String(channelNumber) + " TRIGGERED!");
-                DBG("  Pre-roll buffer size: " + juce::String(preRollBuffer.getNumSamples()) + " samples");
-                DBG("  Pre-roll duration: " + juce::String(preRollBuffer.getNumSamples() / currentSampleRate, 3) + "s");
-
                 waitingForTrigger = false;
                 recording = true;
                 silenceCounter = 0;
                 silenceStartSample = 0;
+                overrunReported = false;
                 preRollPending = true; // Flag that pre-roll needs writing
 
                 // Copy pre-roll buffer NOW (before any writes happen)
@@ -387,18 +477,15 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
                     orderedPreRollBuffer.copyFrom(0, samplesFromIndexToEnd, preRollBuffer, 0, 0, preRollBufferIndex);
                     preRollPendingSamples = preRollSamples; // Track size of buffered data
                     recordedSamples = 0; // Will count samples after pre-roll is written
-
-                    DBG("  Pre-roll copied: " + juce::String(preRollSamples) + " samples");
                 }
                 else
                 {
                     preRollPendingSamples = 0;
                     recordedSamples = 0;
                     preRollPending = false;
-                    DBG("  WARNING: No pre-roll buffer!");
                 }
 
-                // Queue file creation asynchronously
+                // Queue file creation asynchronously (file I/O off the audio thread)
                 juce::MessageManager::callAsync([this]()
                 {
                     startRecordingToFile();
@@ -410,51 +497,46 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
         // Handle recording
         if (recording)
         {
-            if (activeWriter.load() != nullptr)
+            bool wroteToFile = false;
             {
-                // Write pending pre-roll first (once file is ready)
-                if (preRollPending)
+                const juce::ScopedLock wl(writerLock);
+                auto* writer = activeWriter.load(std::memory_order_acquire);
+                if (writer != nullptr)
                 {
-                    const float* channelData[1] = { orderedPreRollBuffer.getReadPointer(0) };
+                    // Write pending pre-roll first (once file is ready)
+                    if (preRollPending)
+                    {
+                        const float* preData[1] = { orderedPreRollBuffer.getReadPointer(0) };
+                        writer->write(preData, preRollPendingSamples);
+                        preRollPending = false;
+                        preRollPendingSamples = 0;
+                        overrunReported = false;
+                    }
 
-                    activeWriter.load()->write(channelData, preRollPendingSamples);
-                    DBG("Track " + juce::String(channelNumber) + " wrote pre-roll: " + 
-                        juce::String(preRollPendingSamples) + " samples (" + 
-                        juce::String(preRollPendingSamples / currentSampleRate, 3) + "s)");
-
-                    preRollPending = false; // Mark as written
-                    preRollPendingSamples = 0;
+                    // Write current samples
+                    const float* channelData[1] = { samples };
+                    writer->write(channelData, numSamples);
+                    recordedSamples += numSamples;
+                    wroteToFile = true;
                 }
-
-                // Write current samples
-                const float* channelData[1] = { samples };
-                activeWriter.load()->write(channelData, numSamples);
-
-                recordedSamples += numSamples;
             }
-            else
+
+            if (!wroteToFile)
             {
-                // File creation still pending - extend the ordered pre-roll buffer!
-                // Shift buffer left and append new samples to end
+                // File creation still pending - keep the audio in the bounded ordered
+                // buffer (no allocation on the audio thread). If it fills, we drop
+                // rather than block/allocate.
                 int currentSize = preRollPendingSamples;
-                int newSize = currentSize + numSamples;
-
-                // Ensure buffer is large enough (grow if needed)
-                if (orderedPreRollBuffer.getNumSamples() < newSize)
+                if (currentSize + numSamples <= orderedPreRollBuffer.getNumSamples())
                 {
-                    orderedPreRollBuffer.setSize(1, newSize + 48000, true, true); // Add 1s headroom
+                    orderedPreRollBuffer.copyFrom(0, currentSize, samples, numSamples);
+                    preRollPendingSamples = currentSize + numSamples;
                 }
-
-                // Append new samples to end of buffer
-                for (int i = 0; i < numSamples; ++i)
+                else if (!overrunReported)
                 {
-                    orderedPreRollBuffer.setSample(0, currentSize + i, samples[i]);
+                    overrunReported = true;
+                    DBG("Track " + juce::String(channelNumber) + " pre-file buffer full - dropping until writer ready");
                 }
-
-                preRollPendingSamples = newSize;
-
-                DBG("Track " + juce::String(channelNumber) + " buffering samples (writer not ready): " + 
-                    juce::String(preRollPendingSamples) + " total samples buffered");
             }
 
             // Check for silence to auto-stop (use simple RMS threshold)
@@ -470,21 +552,14 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
                 if (silenceCounter > silenceThreshold)
                 {
                     // Silence detected - stop recording (queue to message thread!)
-                    // Report duration UP TO when silence started (not including silent tail)
-                    auto durationWithSilence = recordedSamples / currentSampleRate;
                     auto durationTrimmed = silenceStartSample / currentSampleRate;
-
-                    DBG("Track " + juce::String(channelNumber) + " SILENCE DETECTED:");
-                    DBG("  Total recorded: " + juce::String(durationWithSilence, 2) + "s");
-                    DBG("  Trimmed duration: " + juce::String(durationTrimmed, 2) + "s");
-                    DBG("  Silence trimmed: " + juce::String(durationWithSilence - durationTrimmed, 2) + "s");
 
                     recording = false;
                     waitingForTrigger = true;
                     silenceCounter = 0;
                     silenceStartSample = 0;
                     preRollPending = false;
-                    preRollPendingSamples = 0; // Reset buffer counter
+                    preRollPendingSamples = 0;
 
                     // Start cooldown period to prevent immediate re-trigger
                     cooldownCounter = cooldownThreshold;
@@ -495,9 +570,10 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
                     // Stop file and update UI on message thread (NOT audio thread!)
                     juce::MessageManager::callAsync([this, durationTrimmed]()
                     {
-                        stopRecordingToFile();  // Safe: on message thread now
-                        statusLabel.setText("Captured " + juce::String(durationTrimmed, 2) + "s - cooldown...", 
+                        stopRecordingToFile();
+                        statusLabel.setText("Captured " + juce::String(durationTrimmed, 2) + "s - cooldown...",
                                            juce::dontSendNotification);
+                        noteCaptureComplete();
                     });
                 }
             }
@@ -509,12 +585,16 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
         }
     }
     // Manual recording mode
-    else if (recording && activeWriter.load() != nullptr)
+    else if (recording)
     {
-        // Write samples to file (non-blocking FIFO)
-        const float* channelData[1] = { samples };
-        activeWriter.load()->write(channelData, numSamples);
-        recordedSamples += numSamples;
+        const juce::ScopedLock wl(writerLock);
+        auto* writer = activeWriter.load(std::memory_order_acquire);
+        if (writer != nullptr)
+        {
+            const float* channelData[1] = { samples };
+            writer->write(channelData, numSamples);
+            recordedSamples += numSamples;
+        }
     }
 }
 
@@ -522,167 +602,93 @@ void Track::microphoneStarted(double sampleRate, int blockSize)
 {
     juce::ScopedLock lock(recordingLock);
     currentSampleRate = sampleRate;
+    currentBlockSize = blockSize;
 
-    // Configure sound detector for this sample rate
+    // Configure sound detector for this sample rate, then push all UI values in
+    // (this is what makes loaded/persisted detector settings actually take effect).
     soundDetector.setSamplingRate(sampleRate);
-    soundDetector.setDefaultThreshold((float)thresholdSlider.getValue());
-
-    // Calculate silence threshold based on actual buffer size and sample rate
-    silenceThreshold = static_cast<int>((silenceDuration * sampleRate) / blockSize);
+    applyDetectorSettings();
 
     // Calculate cooldown threshold (0.5 seconds to prevent rapid re-triggering)
-    cooldownThreshold = static_cast<int>((0.5f * sampleRate) / blockSize);
-
-    DBG("Track " + juce::String(channelNumber) + ":");
-    DBG("  Silence threshold: " + juce::String(silenceThreshold) + 
-        " callbacks (" + juce::String(silenceDuration, 1) + "s)");
-    DBG("  Cooldown threshold: " + juce::String(cooldownThreshold) + " callbacks (0.5s)");
-    DBG("  Detection window: " + juce::String(soundDetector.getDetectionWindow(), 3) + "s");
-    DBG("  Crossings threshold: " + juce::String(soundDetector.getCrossingsThreshold()));
+    cooldownThreshold = juce::jmax(1, (int)((0.5f * sampleRate) / blockSize));
 
     // Update spectrogram with sample rate for frequency range calculation
     spectrogram.setSampleRate(sampleRate);
 
-    // Initialize pre-roll buffer
-    int bufferSize = static_cast<int>(currentSampleRate * preRollDuration);
-    preRollBuffer.setSize(1, bufferSize);
-    preRollBuffer.clear();
-
-    // Allocate ordered buffer larger for file creation delays
-    orderedPreRollBuffer.setSize(1, bufferSize + static_cast<int>(currentSampleRate));
-    preRollBufferIndex = 0;
+    recreatePreRollBuffers();
 
     juce::MessageManager::callAsync([this]()
     {
-        statusLabel.setText("Ready (" + juce::String(currentSampleRate / 1000.0, 1) + " kHz)", 
+        statusLabel.setText("Ready (" + juce::String(currentSampleRate / 1000.0, 1) + " kHz)",
                            juce::dontSendNotification);
     });
 }
 
 void Track::microphoneStopped()
 {
-    juce::ScopedLock lock(recordingLock);
-
-    if (recording)
+    bool wasRecording = false;
     {
+        juce::ScopedLock lock(recordingLock);
+        wasRecording = recording;
         recording = false;
-        juce::MessageManager::callAsync([this]()
+        waitingForTrigger = false;
+    }
+
+    // Close the file on the message thread so all writer teardown stays serialized there.
+    juce::MessageManager::callAsync([this, wasRecording]()
+    {
+        stopRecordingToFile();
+
+        if (wasRecording)
         {
             recordButton.setToggleState(false, juce::dontSendNotification);
             recordButton.setButtonText("Record");
-            recordButton.setColour(juce::TextButton::buttonColourId, 
+            recordButton.setColour(juce::TextButton::buttonColourId,
                                    getLookAndFeel().findColour(juce::TextButton::buttonColourId));
             statusLabel.setText("Audio device stopped", juce::dontSendNotification);
-        });
-    }
+        }
+    });
 }
 
 void Track::microphoneError(const juce::String& errorMessage)
 {
-    DBG("Track " + juce::String(channelNumber) + " received error: " + errorMessage);
+    juce::Logger::writeToLog("Track '" + trackName + "' error: " + errorMessage);
 
-    juce::ScopedLock lock(recordingLock);
-
-    // Stop recording if active
-    if (recording || armed)
+    bool wasActive = false;
     {
+        juce::ScopedLock lock(recordingLock);
+        wasActive = recording || armed;
         recording = false;
         armed = false;
         waitingForTrigger = false;
+    }
 
+    if (wasActive)
+    {
         juce::MessageManager::callAsync([this, errorMessage]()
         {
+            stopRecordingToFile();
+
             recordButton.setToggleState(false, juce::dontSendNotification);
             recordButton.setButtonText("Record");
-            recordButton.setColour(juce::TextButton::buttonColourId, 
+            recordButton.setColour(juce::TextButton::buttonColourId,
                                    getLookAndFeel().findColour(juce::TextButton::buttonColourId));
 
             armButton.setToggleState(false, juce::dontSendNotification);
-            armButton.setColour(juce::TextButton::buttonColourId, 
+            armButton.setColour(juce::TextButton::buttonColourId,
                                getLookAndFeel().findColour(juce::TextButton::buttonColourId));
 
             statusLabel.setText("ERROR: " + errorMessage, juce::dontSendNotification);
             statusLabel.setColour(juce::Label::textColourId, juce::Colours::red);
 
-            // Flash the status label
+            // Flash the status label back to normal after a few seconds
             juce::Timer::callAfterDelay(3000, [this]()
             {
-                statusLabel.setColour(juce::Label::textColourId, 
+                statusLabel.setColour(juce::Label::textColourId,
                                      getLookAndFeel().findColour(juce::Label::textColourId));
                 statusLabel.setText("Ready", juce::dontSendNotification);
             });
         });
-    }
-}
-
-void Track::saveRecordingToFile()
-{
-    if (recordedSamples == 0 || currentSampleRate <= 0.0)
-        return;
-
-    if (!recordingFolder.exists())
-    {
-        DBG("Recording folder not set - cannot save");
-        return;
-    }
-
-    // Get current time
-    auto now = juce::Time::getCurrentTime();
-
-    // Create folder structure: <Output>/TrackName/Day/Hour/
-    auto dayFolder = now.formatted("%Y%m%d");  // YYMMDD format
-    auto hourFolder = now.formatted("%H");      // HH format (00-23)
-
-    auto saveFolder = recordingFolder
-        .getChildFile(trackName)
-        .getChildFile(dayFolder)
-        .getChildFile(hourFolder);
-
-    saveFolder.createDirectory();
-
-    // Create filename: TrackName_YYMMDD_HHMMSS.wav
-    auto timestamp = now.formatted("%Y%m%d_%H%M%S");
-    auto filename = trackName + "_" + timestamp + ".wav";
-    auto outputFile = saveFolder.getChildFile(filename);
-
-    // Create temporary buffer with only recorded samples
-    juce::AudioBuffer<float> tempBuffer(1, recordedSamples);
-    tempBuffer.copyFrom(0, 0, recordedBuffer, 0, 0, recordedSamples);
-
-    // Save as WAV file
-    outputFile.deleteFile(); // Delete if exists
-
-    if (auto fileStream = outputFile.createOutputStream())
-    {
-        juce::WavAudioFormat wavFormat;
-
-        if (auto writer = wavFormat.createWriterFor(fileStream.get(), 
-                                                     currentSampleRate,
-                                                     tempBuffer.getNumChannels(),
-                                                     24, // 24-bit
-                                                     {},
-                                                     0))
-        {
-            fileStream.release(); // Writer now owns the stream
-
-            writer->writeFromAudioSampleBuffer(tempBuffer, 0, tempBuffer.getNumSamples());
-            delete writer;
-
-            DBG("Saved recording: " + outputFile.getFullPathName());
-
-            juce::MessageManager::callAsync([this, filename]()
-            {
-                statusLabel.setText("Saved: " + filename, juce::dontSendNotification);
-            });
-        }
-        else
-        {
-            DBG("Failed to create WAV writer");
-        }
-    }
-    else
-    {
-        DBG("Failed to create output stream for: " + outputFile.getFullPathName());
     }
 }
 
@@ -693,14 +699,14 @@ void Track::startRecordingToFile()
 
     if (!recordingFolder.exists())
     {
-        DBG("Recording folder not set - cannot start recording");
+        juce::Logger::writeToLog("Track '" + trackName + "': recording folder not set - cannot start recording");
         return;
     }
 
     // Get current time
     auto now = juce::Time::getCurrentTime();
 
-    // Create folder structure: <Output>/TrackName/Day/Hour/
+    // Create folder structure: <Output>/TrackName/YYYYMMDD/HH/
     auto dayFolder = now.formatted("%Y%m%d");
     auto hourFolder = now.formatted("%H");
 
@@ -711,13 +717,13 @@ void Track::startRecordingToFile()
 
     saveFolder.createDirectory();
 
-    // Create filename: TrackName_YYMMDD_HHMMSS.wav
-    auto timestamp = now.formatted("%Y%m%d_%H%M%S");
+    // Filename: TrackName_YYYYMMDD_HHMMSS_mmm.wav (millisecond precision avoids
+    // collisions when two captures start within the same second).
+    auto timestamp = now.formatted("%Y%m%d_%H%M%S") + juce::String::formatted("_%03d", now.getMilliseconds());
     auto filename = trackName + "_" + timestamp + ".wav";
-    auto outputFile = saveFolder.getChildFile(filename);
 
-    // Delete if exists
-    outputFile.deleteFile();
+    // Never overwrite an existing file - pick a non-clashing sibling if needed.
+    auto outputFile = saveFolder.getChildFile(filename).getNonexistentSibling();
 
     // Create output stream
     if (auto fileStream = outputFile.createOutputStream())
@@ -734,36 +740,38 @@ void Track::startRecordingToFile()
         {
             fileStream.release(); // Writer now owns the stream
 
-            // Create threaded writer with as much buffer space as our preroll buffer
-            threadedWriter.reset(new juce::AudioFormatWriter::ThreadedWriter(writer, backgroundThread, currentSampleRate * 10));
+            // Threaded writer with a generous FIFO (~10s) so bursts never block the
+            // audio thread or overrun before the disk catches up.
+            int fifoSamples = (int)(currentSampleRate * 10.0);
+            threadedWriter.reset(new juce::AudioFormatWriter::ThreadedWriter(writer, backgroundThread, fifoSamples));
 
             // Activate the writer
             const juce::ScopedLock sl(writerLock);
             activeWriter = threadedWriter.get();
 
-            DBG("Started recording to: " + outputFile.getFullPathName());
+            juce::Logger::writeToLog("Track '" + trackName + "' recording -> " + outputFile.getFullPathName());
         }
         else
         {
-            DBG("Failed to create WAV writer");
+            juce::Logger::writeToLog("Track '" + trackName + "': failed to create WAV writer");
         }
     }
     else
     {
-        DBG("Failed to create output stream for: " + outputFile.getFullPathName());
+        juce::Logger::writeToLog("Track '" + trackName + "': failed to create output stream for "
+                                 + outputFile.getFullPathName());
     }
 }
 
 void Track::stopRecordingToFile()
 {
-    // Clear the active writer pointer (audio thread will stop writing)
+    // Clear the active writer pointer under the lock (audio thread will stop using it)
     {
         const juce::ScopedLock sl(writerLock);
         activeWriter = nullptr;
     }
 
-    // Now delete the writer (flushes remaining data to disk on background thread)
+    // Now delete the writer (flushes remaining data to disk on background thread).
+    // Done outside writerLock so a brief flush can't block the audio thread.
     threadedWriter.reset();
-
-    DBG("Stopped recording");
 }
