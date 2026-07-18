@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 
-<JUCERPROJECT id="hmQJyk" name="JUCERecorder" projectType="guiapp" useAppConfig="0"
+<JUCERPROJECT id="hmQJyk" name="Roost" projectType="guiapp" useAppConfig="0"
               addUsingNamespaceToJuceHeader="0" jucerFormatVersion="1">
-  <MAINGROUP id="ACJJ8y" name="JUCERecorder">
+  <MAINGROUP id="ACJJ8y" name="Roost">
     <GROUP id="{D3A7D7C8-50DD-42CB-6731-31E9E9252FD2}" name="Source">
       <FILE id="Q1FcQt" name="SoundDetector.cpp" compile="1" resource="0"
             file="Source/SoundDetector.cpp"/>
@@ -42,8 +42,8 @@
   <EXPORTFORMATS>
     <LINUX_MAKE targetFolder="Builds/LinuxMakefile">
       <CONFIGURATIONS>
-        <CONFIGURATION isDebug="1" name="Debug" targetName="JUCERecorder"/>
-        <CONFIGURATION isDebug="0" name="Release" targetName="JUCERecorder"/>
+        <CONFIGURATION isDebug="1" name="Debug" targetName="Roost"/>
+        <CONFIGURATION isDebug="0" name="Release" targetName="Roost"/>
       </CONFIGURATIONS>
       <MODULEPATHS>
         <MODULEPATH id="juce_audio_basics" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
@@ -64,8 +64,8 @@
     </LINUX_MAKE>
     <VS2026 targetFolder="Builds/VisualStudio2026">
       <CONFIGURATIONS>
-        <CONFIGURATION isDebug="1" name="Debug" targetName="JUCERecorder"/>
-        <CONFIGURATION isDebug="0" name="Release" targetName="JUCERecorder"/>
+        <CONFIGURATION isDebug="1" name="Debug" targetName="Roost"/>
+        <CONFIGURATION isDebug="0" name="Release" targetName="Roost"/>
       </CONFIGURATIONS>
       <MODULEPATHS>
         <MODULEPATH id="juce_audio_basics" path="C:/Users/Latho/Documents/github/JUCE/modules"/>

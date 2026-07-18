@@ -5,7 +5,7 @@ MainComponent::MainComponent()
 {
 	// Get settings file location
 	auto appDataDir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-		.getChildFile("JUCERecorder");
+		.getChildFile("Roost");
 
 	settingsFile = appDataDir.getChildFile("settings.xml");
 
@@ -14,8 +14,8 @@ MainComponent::MainComponent()
 	auto logFolder = appDataDir.getChildFile("logs");
 	logFolder.createDirectory();
 	// Keep a rolling ~1 MB of history (trims the start of the file on startup).
-	fileLogger.reset(new juce::FileLogger(logFolder.getChildFile("JUCERecorder.log"),
-										  "JUCERecorder session started", 1024 * 1024));
+	fileLogger.reset(new juce::FileLogger(logFolder.getChildFile("Roost.log"),
+										  "Roost session started", 1024 * 1024));
 	juce::Logger::setCurrentLogger(fileLogger.get());
 
 	// Initialize with support for up to 64 channels, but don't force them all on yet
@@ -223,7 +223,7 @@ void MainComponent::showRecordingFolderDialog()
 
 void MainComponent::saveSettings()
 {
-	auto xml = std::make_unique<juce::XmlElement>("JUCERecorderSettings");
+	auto xml = std::make_unique<juce::XmlElement>("RoostSettings");
 
 	// Save audio device settings
 	if (auto deviceState = deviceManager.createStateXml())
