@@ -99,6 +99,17 @@ Track::Track(Microphone& mic, int channelNum)
 		soundDetector.setCrossingsThreshold((int)crossingsSlider.getValue());
 	};
 
+	addAndMakeVisible(confirmLabel);
+
+	addAndMakeVisible(confirmSlider);
+	confirmSlider.setRange(0.0, 1.0, 0.05);
+	confirmSlider.setValue(confirmDuration);
+	confirmSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 50, 20);
+	confirmSlider.setTextValueSuffix(" s");
+	confirmSlider.setTooltip("How long the detector must keep firing before a file is actually "
+	                          "started (0 = commit on first detection, the old behaviour)");
+	confirmSlider.onValueChange = [this]() { setConfirmDuration((float)confirmSlider.getValue()); };
+
 	addAndMakeVisible(silenceLabel);
 
 	addAndMakeVisible(silenceSlider);
@@ -192,7 +203,10 @@ void Track::resized()
 	detectionWindowSlider.setBounds(detectorRow.removeFromLeft(120));
 	detectorRow.removeFromLeft(10);
 	crossingsLabel.setBounds(detectorRow.removeFromLeft(70));
-	crossingsSlider.setBounds(detectorRow);
+	crossingsSlider.setBounds(detectorRow.removeFromLeft(100));
+	detectorRow.removeFromLeft(10);
+	confirmLabel.setBounds(detectorRow.removeFromLeft(70));
+	confirmSlider.setBounds(detectorRow);
 
 	bounds.removeFromTop(5);
 	auto silenceRow = bounds.removeFromTop(25);
@@ -246,6 +260,14 @@ void Track::setPreRollDuration(float seconds)
     recreatePreRollBuffers();
 }
 
+void Track::setConfirmDuration(float seconds)
+{
+    juce::ScopedLock lock(recordingLock);
+    confirmDuration = seconds;
+    updateConfirmThresholds();
+    recreatePreRollBuffers(); // buffer headroom depends on confirmPatienceSamples
+}
+
 void Track::applyDetectorSettings()
 {
     float thr = (float)thresholdSlider.getValue();
@@ -258,12 +280,29 @@ void Track::applyDetectorSettings()
 
     silenceDuration = (float)silenceSlider.getValue();
     updateSilenceThreshold();
+
+    confirmDuration = (float)confirmSlider.getValue();
+    updateConfirmThresholds();
 }
 
 void Track::updateSilenceThreshold()
 {
     if (currentSampleRate > 0.0 && currentBlockSize > 0)
         silenceThreshold = juce::jmax(1, (int)((silenceDuration * currentSampleRate) / currentBlockSize));
+}
+
+void Track::updateConfirmThresholds()
+{
+    if (currentSampleRate > 0.0)
+    {
+        confirmActiveSamplesNeeded = (int)(confirmDuration * currentSampleRate);
+
+        // Give the candidate a few multiples of confirmDuration worth of elapsed
+        // time to accumulate that much *active* time before giving up. Real song
+        // bouts keep re-triggering; a single brief burst won't.
+        confirmPatienceSamples = juce::jmax((int)(confirmPatienceMinSeconds * currentSampleRate),
+                                             (int)(confirmActiveSamplesNeeded * confirmPatienceMultiplier));
+    }
 }
 
 void Track::recreatePreRollBuffers()
@@ -275,10 +314,13 @@ void Track::recreatePreRollBuffers()
     preRollBuffer.setSize(1, bufferSize);
     preRollBuffer.clear();
 
-    // Ordered buffer holds the pre-roll plus a bounded amount of headroom so the
-    // audio thread can keep buffering while the file is being created, without
-    // ever having to allocate.
-    int headroom = (int)(currentSampleRate * preFileHeadroomSeconds);
+    // Ordered buffer holds the pre-roll, plus everything buffered during the
+    // candidate (confirmation) phase, plus the existing file-creation-latency
+    // headroom - candidate audio is buffered the same bounded, no-allocation way
+    // audio already was while a file was still being created.
+    updateConfirmThresholds();
+    int fileCreationHeadroom = (int)(currentSampleRate * preFileHeadroomSeconds);
+    int headroom = confirmPatienceSamples + fileCreationHeadroom;
     orderedPreRollBuffer.setSize(1, bufferSize + headroom);
     orderedPreRollBuffer.clear();
 
@@ -362,6 +404,9 @@ void Track::setArmed(bool shouldArm)
         {
             waitingForTrigger = true;
             recording = false;
+            candidate = false;
+            candidateActiveSamples = 0;
+            candidateElapsedSamples = 0;
             recordedSamples = 0;
             silenceCounter = 0;
             silenceStartSample = 0;
@@ -377,6 +422,7 @@ void Track::setArmed(bool shouldArm)
         {
             waitingForTrigger = false;
             recording = false;
+            candidate = false;
             needStopFile = true;
         }
     }
@@ -424,9 +470,11 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
     // Armed mode - threshold-triggered recording
     if (armed)
     {
-        // Always update pre-roll buffer when armed and NOT recording
-        // (includes cooldown period and waiting-for-trigger period)
-        if (!recording && preRollBuffer.getNumSamples() > 0)
+        // Always update pre-roll buffer while waiting for a trigger (this includes
+        // the cooldown period). Once a candidate/recording episode has started,
+        // the ordered buffer takes over and the rolling pre-roll buffer is left
+        // alone until we're back to waiting.
+        if (waitingForTrigger && preRollBuffer.getNumSamples() > 0)
         {
             int bufferSize = preRollBuffer.getNumSamples();
             for (int i = 0; i < numSamples; ++i)
@@ -453,43 +501,121 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
             return;
         }
 
-        // Only run detection when waiting for trigger (NOT during recording!)
+        // Keep the detector's envelope/noise-floor/crossing-count running
+        // continuously whenever armed (waiting, candidate, or recording) so:
+        //   (a) the adaptive noise floor tracks the box's background level
+        //       continuously instead of going stale mid-bout, and
+        //   (b) offset can reuse this same band-limited, adaptive signal as
+        //       onset (see "stillActive" below), instead of an unrelated raw
+        //       broadband RMS threshold.
+        soundDetector.processBuffer(samples, numSamples);
+        bool detectorFired = soundDetector.consumeDetection();
+
+        // Set when a candidate is confirmed on this exact callback, so the
+        // "recording" block below doesn't also append this block's samples to
+        // orderedPreRollBuffer a second time (they were already appended by the
+        // candidate branch just above it).
+        bool justConfirmedThisBlock = false;
+
         if (waitingForTrigger)
         {
-            soundDetector.processBuffer(samples, numSamples);
-
-            if (soundDetector.consumeDetection())
+            if (detectorFired)
             {
-                // Sound detected! Prepare to start recording
+                // Sound detected - don't commit to a file yet. A single
+                // qualifying detection window used to be enough to save a clip,
+                // which is why brief non-song bursts (a call, a hop, a cage
+                // bump) were getting saved as short files. Instead, start a
+                // "candidate" episode: buffer audio (pre-roll + everything from
+                // here on) and require the detector to keep firing for
+                // confirmDuration worth of accumulated active time before
+                // actually starting to record.
                 waitingForTrigger = false;
-                recording = true;
-                silenceCounter = 0;
-                silenceStartSample = 0;
+                candidate = true;
+                candidateActiveSamples = numSamples;  // this block already qualified
+                candidateElapsedSamples = numSamples;
                 overrunReported = false;
-                preRollPending = true; // Flag that pre-roll needs writing
 
-                // Copy pre-roll buffer NOW (before any writes happen)
+                // Snapshot the pre-roll now, into the ordered buffer.
                 if (preRollBuffer.getNumSamples() > 0)
                 {
                     int preRollSamples = preRollBuffer.getNumSamples();
                     int samplesFromIndexToEnd = preRollSamples - preRollBufferIndex;
                     orderedPreRollBuffer.copyFrom(0, 0, preRollBuffer, 0, preRollBufferIndex, samplesFromIndexToEnd);
                     orderedPreRollBuffer.copyFrom(0, samplesFromIndexToEnd, preRollBuffer, 0, 0, preRollBufferIndex);
-                    preRollPendingSamples = preRollSamples; // Track size of buffered data
-                    recordedSamples = 0; // Will count samples after pre-roll is written
+                    preRollPendingSamples = preRollSamples;
                 }
                 else
                 {
                     preRollPendingSamples = 0;
-                    recordedSamples = 0;
-                    preRollPending = false;
                 }
 
-                // Queue file creation asynchronously (file I/O off the audio thread)
+                // Also buffer this triggering block right after the pre-roll, so
+                // no audio is lost between trigger and confirmation.
+                if (preRollPendingSamples + numSamples <= orderedPreRollBuffer.getNumSamples())
+                {
+                    orderedPreRollBuffer.copyFrom(0, preRollPendingSamples, samples, numSamples);
+                    preRollPendingSamples += numSamples;
+                }
+
+                juce::MessageManager::callAsync([this]()
+                {
+                    statusLabel.setText("Candidate - confirming...", juce::dontSendNotification);
+                });
+            }
+        }
+        else if (candidate)
+        {
+            // Keep buffering audio since the initial trigger (bounded - sized in
+            // recreatePreRollBuffers() to cover confirmPatienceSamples).
+            if (preRollPendingSamples + numSamples <= orderedPreRollBuffer.getNumSamples())
+            {
+                orderedPreRollBuffer.copyFrom(0, preRollPendingSamples, samples, numSamples);
+                preRollPendingSamples += numSamples;
+            }
+            else if (!overrunReported)
+            {
+                overrunReported = true;
+                DBG("Track " + juce::String(channelNumber) + " candidate buffer full - discarding candidate");
+            }
+
+            candidateElapsedSamples += numSamples;
+            if (detectorFired)
+                candidateActiveSamples += numSamples;
+
+            if (candidateActiveSamples >= confirmActiveSamplesNeeded)
+            {
+                // Confirmed! Commit to a file - everything buffered since the
+                // original trigger (pre-roll + candidate audio) gets flushed to
+                // it once it's ready (see the "recording" block below).
+                candidate = false;
+                recording = true;
+                justConfirmedThisBlock = true;
+                silenceCounter = 0;
+                silenceStartSample = 0;
+                overrunReported = false;
+                preRollPending = true;
+                recordedSamples = 0;
+
                 juce::MessageManager::callAsync([this]()
                 {
                     startRecordingToFile();
                     statusLabel.setText("Recording (triggered)...", juce::dontSendNotification);
+                });
+            }
+            else if (candidateElapsedSamples >= confirmPatienceSamples)
+            {
+                // Never sustained long enough - abandon. Nothing gets written
+                // to disk, unlike before, where a single qualifying window was
+                // enough to produce a saved file.
+                candidate = false;
+                waitingForTrigger = true;
+                preRollPending = false;
+                preRollPendingSamples = 0;
+                overrunReported = false;
+
+                juce::MessageManager::callAsync([this]()
+                {
+                    statusLabel.setText("Armed - waiting for trigger...", juce::dontSendNotification);
                 });
             }
         }
@@ -521,11 +647,12 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
                 }
             }
 
-            if (!wroteToFile)
+            if (!wroteToFile && !justConfirmedThisBlock)
             {
                 // File creation still pending - keep the audio in the bounded ordered
                 // buffer (no allocation on the audio thread). If it fills, we drop
-                // rather than block/allocate.
+                // rather than block/allocate. (Skipped on the confirming block itself -
+                // its samples were already appended by the candidate branch above.)
                 int currentSize = preRollPendingSamples;
                 if (currentSize + numSamples <= orderedPreRollBuffer.getNumSamples())
                 {
@@ -539,9 +666,14 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
                 }
             }
 
-            // Check for silence to auto-stop (use simple RMS threshold)
-            auto threshold = thresholdSlider.getValue();
-            if (rms < threshold * 0.5f) // Hysteresis - stop at half threshold
+            // Check for silence to auto-stop. Uses the same band-limited, adaptive
+            // signal as onset (envelope vs. the detector's own adaptive threshold)
+            // rather than a separate raw broadband RMS value - previously onset and
+            // offset were judged on two unrelated metrics, which could let broadband
+            // noise outside the song band hold a recording open indefinitely, or let
+            // a quiet-but-real passage of song get misread as silence.
+            bool stillActive = soundDetector.getEnvelopeValue() > soundDetector.getEffectiveThreshold();
+            if (!stillActive)
             {
                 // First time detecting silence - mark where it started
                 if (silenceCounter == 0)
@@ -632,6 +764,7 @@ void Track::microphoneStopped()
         wasRecording = recording;
         recording = false;
         waitingForTrigger = false;
+        candidate = false;
     }
 
     // Close the file on the message thread so all writer teardown stays serialized there.
@@ -661,6 +794,7 @@ void Track::microphoneError(const juce::String& errorMessage)
         recording = false;
         armed = false;
         waitingForTrigger = false;
+        candidate = false;
     }
 
     if (wasActive)

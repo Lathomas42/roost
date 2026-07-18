@@ -254,6 +254,7 @@ void MainComponent::saveSettings()
 		trackElement->setAttribute("detectionWindow", track->getDetectionWindow());
 		trackElement->setAttribute("crossingsThreshold", track->getCrossingsThreshold());
 		trackElement->setAttribute("silenceDuration", track->getSilenceDuration());
+		trackElement->setAttribute("confirmDuration", track->getConfirmDuration());
 		trackElement->setAttribute("adaptive", track->getAdaptiveEnabled());
 	}
 
@@ -318,6 +319,7 @@ void MainComponent::loadSettings()
 			track->setDetectionWindowValue((float)trackElement->getDoubleAttribute("detectionWindow", SoundDetector::DEFAULT_DETECTION_WINDOW));
 			track->setCrossingsThresholdValue(trackElement->getIntAttribute("crossingsThreshold", SoundDetector::DEFAULT_CROSSINGS_THRESHOLD));
 			track->setSilenceValue((float)trackElement->getDoubleAttribute("silenceDuration", 0.3));
+			track->setConfirmValue((float)trackElement->getDoubleAttribute("confirmDuration", 0.25));
 			track->setAdaptiveEnabledValue(trackElement->getBoolAttribute("adaptive", true));
 			track->setRecordingFolder(recordingFolder);
 

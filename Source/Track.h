@@ -29,6 +29,7 @@ public:
     void setChannelSpeed(int speed);
     void setAmplitudeThreshold(float threshold);
     void setPreRollDuration(float seconds);
+    void setConfirmDuration(float seconds);  // live change while running - locks and resizes buffers
     void setRecordingFolder(const juce::File& folder) { recordingFolder = folder; }
 
     // Set by the owner (MainComponent) so the track can ask to be removed.
@@ -49,6 +50,7 @@ public:
     float getDetectionWindow() const { return (float)detectionWindowSlider.getValue(); }
     int getCrossingsThreshold() const { return (int)crossingsSlider.getValue(); }
     float getSilenceDuration() const { return (float)silenceSlider.getValue(); }
+    float getConfirmDuration() const { return (float)confirmSlider.getValue(); }
     bool getAdaptiveEnabled() const { return adaptiveButton.getToggleState(); }
     int getSpectrogramSpeed() const { return spectrogramSpeedSelector.getSelectedId(); }
     void setSpectrogramSpeed(int speed) { spectrogramSpeedSelector.setSelectedId(speed, juce::dontSendNotification); }
@@ -78,6 +80,12 @@ public:
         silenceDuration = value;
         updateSilenceThreshold();
     }
+    void setConfirmValue(float value)
+    {
+        confirmSlider.setValue(value, juce::dontSendNotification);
+        confirmDuration = value;
+        updateConfirmThresholds();
+    }
     void setAdaptiveEnabledValue(bool value)
     {
         adaptiveButton.setToggleState(value, juce::dontSendNotification);
@@ -95,6 +103,7 @@ public:
 private:
     void applyDetectorSettings();   // push all slider/toggle values into the detector + display
     void updateSilenceThreshold();  // recompute silence callback count from seconds
+    void updateConfirmThresholds(); // recompute confirm sample counts from confirmDuration/seconds
     void recreatePreRollBuffers();  // (re)allocate pre-roll buffers for the current sample rate
     void noteCaptureComplete();     // bump capture counter + label (message thread only)
 
@@ -103,6 +112,10 @@ private:
     bool recording = false;
     bool armed = false;
     bool waitingForTrigger = false;
+    // Between waitingForTrigger and recording: the detector has fired at least
+    // once, but hasn't yet sustained long enough (confirmDuration) to commit to
+    // an actual file. See audioDataReceived() and updateConfirmThresholds().
+    bool candidate = false;
     juce::String trackName = "Track";
     juce::File recordingFolder;
 
@@ -124,6 +137,8 @@ private:
     juce::Slider detectionWindowSlider;
     juce::Label crossingsLabel{ {}, "Crossings:" };
     juce::Slider crossingsSlider;
+    juce::Label confirmLabel{ {}, "Confirm:" };
+    juce::Slider confirmSlider;
     juce::Label silenceLabel{ {}, "Silence:" };
     juce::Slider silenceSlider;
     juce::ToggleButton adaptiveButton{ "Adaptive thr." };
@@ -152,6 +167,22 @@ private:
     float silenceDuration = 0.3f; // Seconds of silence that ends a capture (user-adjustable)
     int cooldownCounter = 0;      // Prevent immediate re-trigger after stopping
     int cooldownThreshold = 50;   // ~0.5s cooldown period
+
+    // Confirmation gate: require the detector to keep firing for a sustained
+    // amount of time before actually committing to a file. Without this, a
+    // single qualifying detection window (default 100ms) was enough to save a
+    // clip - which is why brief non-song bursts (calls, hops, cage noise) were
+    // getting saved as short files. 0s reproduces the old instant-commit
+    // behaviour, for comparison/rollback.
+    float confirmDuration = 0.25f;        // seconds of accumulated *active* time required
+    int confirmActiveSamplesNeeded = 0;   // computed from confirmDuration * sampleRate
+    int confirmPatienceSamples = 0;       // give up (abandon, no file) if this much time
+                                           // elapses since the candidate started without
+                                           // reaching confirmActiveSamplesNeeded
+    int candidateActiveSamples = 0;       // accumulated "detector fired" samples this episode
+    int candidateElapsedSamples = 0;      // total samples elapsed since candidate onset
+    static constexpr float confirmPatienceMultiplier = 4.0f; // patience = confirmDuration * this...
+    static constexpr float confirmPatienceMinSeconds = 1.0f; // ...but never less than this
 
     // Seconds of headroom reserved in orderedPreRollBuffer for file-creation latency.
     // Bounds the buffer so the audio thread never has to allocate.

@@ -66,6 +66,11 @@ public:
     // Live values (audio thread only) - useful for display/diagnostics
     float getNoiseFloor() const { return noiseFloor; }
     float getEffectiveThreshold() const { return currentThreshold; }
+    // Current smoothed envelope value. Comparing this to getEffectiveThreshold()
+    // gives a band-limited, adaptively-thresholded "is there song-band energy
+    // right now" signal - used by Track for offset detection so onset and
+    // offset share one consistent signal instead of two unrelated ones.
+    float getEnvelopeValue() const { return envelopeValue; }
 
     // Envelope follower parameters (controls smoothing)
     void setAttackTime(float milliseconds);   // How fast envelope rises (1-50ms)
