@@ -92,9 +92,10 @@ void MainComponent::addTrack()
 {
 	int channelNum = tracks.size();
 	auto* track = new Track(microphone, channelNum);
-	track->setSize(760, trackHeight);
+	track->setSize(760, track->getPreferredHeight());
 	track->setRecordingFolder(recordingFolder);
 	track->onRemoveRequested = [this, track]() { removeTrack(track); };
+	track->onHeightChanged = [this]() { resized(); };
 	tracks.add(track);
 	tracksContainer.addAndMakeVisible(track);
 	resized();
@@ -184,8 +185,9 @@ void MainComponent::resized()
 	int totalHeight = 0;
 	for (auto* track : tracks)
 	{
-		track->setBounds(0, totalHeight, tracksViewport.getWidth() - 20, trackHeight);
-		totalHeight += trackHeight + 5;
+		int h = track->getPreferredHeight();
+		track->setBounds(0, totalHeight, tracksViewport.getWidth() - 20, h);
+		totalHeight += h + 5;
 	}
 	tracksContainer.setSize(tracksViewport.getWidth() - 20, totalHeight);
 }
@@ -256,6 +258,7 @@ void MainComponent::saveSettings()
 		trackElement->setAttribute("silenceDuration", track->getSilenceDuration());
 		trackElement->setAttribute("confirmDuration", track->getConfirmDuration());
 		trackElement->setAttribute("adaptive", track->getAdaptiveEnabled());
+		trackElement->setAttribute("settingsExpanded", track->getSettingsExpanded());
 	}
 
 	// Create directory if needed
@@ -308,8 +311,8 @@ void MainComponent::loadSettings()
 
 			// Create track
 			auto* track = new Track(microphone, channelNum);
-			track->setSize(760, trackHeight);
 			track->onRemoveRequested = [this, track]() { removeTrack(track); };
+			track->onHeightChanged = [this]() { resized(); };
 
 			// Restore settings
 			track->setTrackName(trackElement->getStringAttribute("name", "Track " + juce::String(tracks.size() + 1)));
@@ -321,7 +324,9 @@ void MainComponent::loadSettings()
 			track->setSilenceValue((float)trackElement->getDoubleAttribute("silenceDuration", 0.3));
 			track->setConfirmValue((float)trackElement->getDoubleAttribute("confirmDuration", 0.25));
 			track->setAdaptiveEnabledValue(trackElement->getBoolAttribute("adaptive", true));
+			track->setSettingsExpanded(trackElement->getBoolAttribute("settingsExpanded", false));
 			track->setRecordingFolder(recordingFolder);
+			track->setSize(760, track->getPreferredHeight());
 
 			tracks.add(track);
 			tracksContainer.addAndMakeVisible(track);

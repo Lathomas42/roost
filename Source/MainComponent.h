@@ -73,7 +73,8 @@ private:
 	bool lowDiskWarned = false;
 	static constexpr int64_t lowDiskThresholdBytes = 2LL * 1024 * 1024 * 1024; // 2 GB
 
-	static constexpr int trackHeight = 300;
+	// Each track reports its own preferred height (Track::getPreferredHeight()),
+	// which changes when its detector-settings panel is expanded/collapsed.
 
 	JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MainComponent)
 };

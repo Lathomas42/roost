@@ -65,6 +65,7 @@ Track::Track(Microphone& mic, int channelNum)
 		float threshold = (float)thresholdSlider.getValue();
 		setAmplitudeThreshold(threshold);
 		soundDetector.setDefaultThreshold(threshold);
+		updateSettingsSummary();
 	};
 
 	addAndMakeVisible(preRollLabel);
@@ -74,7 +75,11 @@ Track::Track(Microphone& mic, int channelNum)
 	preRollSlider.setValue(0.5);
 	preRollSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 50, 20);
 	preRollSlider.setTextValueSuffix(" s");
-	preRollSlider.onValueChange = [this]() { setPreRollDuration((float)preRollSlider.getValue()); };
+	preRollSlider.onValueChange = [this]()
+	{
+		setPreRollDuration((float)preRollSlider.getValue());
+		updateSettingsSummary();
+	};
 
 	addAndMakeVisible(detectionWindowLabel);
 
@@ -86,6 +91,7 @@ Track::Track(Microphone& mic, int channelNum)
 	detectionWindowSlider.onValueChange = [this]()
 	{
 		soundDetector.setDetectionWindow((float)detectionWindowSlider.getValue());
+		updateSettingsSummary();
 	};
 
 	addAndMakeVisible(crossingsLabel);
@@ -97,6 +103,7 @@ Track::Track(Microphone& mic, int channelNum)
 	crossingsSlider.onValueChange = [this]()
 	{
 		soundDetector.setCrossingsThreshold((int)crossingsSlider.getValue());
+		updateSettingsSummary();
 	};
 
 	addAndMakeVisible(confirmLabel);
@@ -108,7 +115,11 @@ Track::Track(Microphone& mic, int channelNum)
 	confirmSlider.setTextValueSuffix(" s");
 	confirmSlider.setTooltip("How long the detector must keep firing before a file is actually "
 	                          "started (0 = commit on first detection, the old behaviour)");
-	confirmSlider.onValueChange = [this]() { setConfirmDuration((float)confirmSlider.getValue()); };
+	confirmSlider.onValueChange = [this]()
+	{
+		setConfirmDuration((float)confirmSlider.getValue());
+		updateSettingsSummary();
+	};
 
 	addAndMakeVisible(silenceLabel);
 
@@ -121,6 +132,7 @@ Track::Track(Microphone& mic, int channelNum)
 	{
 		silenceDuration = (float)silenceSlider.getValue();
 		updateSilenceThreshold();
+		updateSettingsSummary();
 	};
 
 	addAndMakeVisible(adaptiveButton);
@@ -129,7 +141,17 @@ Track::Track(Microphone& mic, int channelNum)
 	adaptiveButton.onClick = [this]()
 	{
 		soundDetector.setAdaptiveEnabled(adaptiveButton.getToggleState());
+		updateSettingsSummary();
 	};
+
+	addAndMakeVisible(settingsToggleButton);
+	settingsToggleButton.setTooltip("Show/hide the detector tuning sliders for this track");
+	settingsToggleButton.onClick = [this]() { setSettingsExpanded(!settingsExpanded); };
+
+	addAndMakeVisible(settingsSummaryLabel);
+	settingsSummaryLabel.setFont(juce::Font(12.0f));
+	settingsSummaryLabel.setColour(juce::Label::textColourId, juce::Colours::grey);
+	settingsSummaryLabel.setJustificationType(juce::Justification::centredLeft);
 
 	addAndMakeVisible(levelMeter);
 
@@ -146,6 +168,10 @@ Track::Track(Microphone& mic, int channelNum)
 	// Push initial control values into the detector/display so a freshly created
 	// track is consistent even before audio starts.
 	applyDetectorSettings();
+
+	// Start collapsed - a page of many tracks shouldn't default to showing
+	// every tuning slider for every box.
+	setSettingsExpanded(false);
 }
 
 Track::~Track()
@@ -176,6 +202,8 @@ void Track::resized()
 	topRow.removeFromRight(5);
 	spectrogramSpeedSelector.setBounds(topRow.removeFromRight(120));
 	topRow.removeFromRight(5);
+	settingsToggleButton.setBounds(topRow.removeFromRight(100));
+	topRow.removeFromRight(5);
 
 	trackNameLabel.setBounds(topRow.removeFromLeft(45));
 	trackNameEditor.setBounds(topRow.removeFromLeft(100));
@@ -190,32 +218,44 @@ void Track::resized()
 	armButton.setBounds(topRow.removeFromLeft(50));
 
 	bounds.removeFromTop(5);
-	auto thresholdRow = bounds.removeFromTop(25);
-	thresholdLabel.setBounds(thresholdRow.removeFromLeft(70));
-	thresholdSlider.setBounds(thresholdRow.removeFromLeft(130));
-	thresholdRow.removeFromLeft(10);
-	preRollLabel.setBounds(thresholdRow.removeFromLeft(60));
-	preRollSlider.setBounds(thresholdRow);
 
-	bounds.removeFromTop(5);
-	auto detectorRow = bounds.removeFromTop(25);
-	detectionWindowLabel.setBounds(detectorRow.removeFromLeft(80));
-	detectionWindowSlider.setBounds(detectorRow.removeFromLeft(120));
-	detectorRow.removeFromLeft(10);
-	crossingsLabel.setBounds(detectorRow.removeFromLeft(70));
-	crossingsSlider.setBounds(detectorRow.removeFromLeft(100));
-	detectorRow.removeFromLeft(10);
-	confirmLabel.setBounds(detectorRow.removeFromLeft(70));
-	confirmSlider.setBounds(detectorRow);
+	if (settingsExpanded)
+	{
+		auto thresholdRow = bounds.removeFromTop(25);
+		thresholdLabel.setBounds(thresholdRow.removeFromLeft(70));
+		thresholdSlider.setBounds(thresholdRow.removeFromLeft(130));
+		thresholdRow.removeFromLeft(10);
+		preRollLabel.setBounds(thresholdRow.removeFromLeft(60));
+		preRollSlider.setBounds(thresholdRow);
 
-	bounds.removeFromTop(5);
-	auto silenceRow = bounds.removeFromTop(25);
-	silenceLabel.setBounds(silenceRow.removeFromLeft(70));
-	silenceSlider.setBounds(silenceRow.removeFromLeft(130));
-	silenceRow.removeFromLeft(10);
-	adaptiveButton.setBounds(silenceRow.removeFromLeft(130));
+		bounds.removeFromTop(5);
+		auto detectorRow = bounds.removeFromTop(25);
+		detectionWindowLabel.setBounds(detectorRow.removeFromLeft(80));
+		detectionWindowSlider.setBounds(detectorRow.removeFromLeft(120));
+		detectorRow.removeFromLeft(10);
+		crossingsLabel.setBounds(detectorRow.removeFromLeft(70));
+		crossingsSlider.setBounds(detectorRow.removeFromLeft(100));
+		detectorRow.removeFromLeft(10);
+		confirmLabel.setBounds(detectorRow.removeFromLeft(70));
+		confirmSlider.setBounds(detectorRow);
 
-	bounds.removeFromTop(5);
+		bounds.removeFromTop(5);
+		auto silenceRow = bounds.removeFromTop(25);
+		silenceLabel.setBounds(silenceRow.removeFromLeft(70));
+		silenceSlider.setBounds(silenceRow.removeFromLeft(130));
+		silenceRow.removeFromLeft(10);
+		adaptiveButton.setBounds(silenceRow.removeFromLeft(130));
+
+		bounds.removeFromTop(5);
+	}
+	else
+	{
+		auto summaryRow = bounds.removeFromTop(20);
+		settingsSummaryLabel.setBounds(summaryRow);
+
+		bounds.removeFromTop(5);
+	}
+
 	auto statusRow = bounds.removeFromTop(25);
 	capturesLabel.setBounds(statusRow.removeFromRight(220));
 	statusLabel.setBounds(statusRow);
@@ -283,6 +323,8 @@ void Track::applyDetectorSettings()
 
     confirmDuration = (float)confirmSlider.getValue();
     updateConfirmThresholds();
+
+    updateSettingsSummary();
 }
 
 void Track::updateSilenceThreshold()
@@ -325,6 +367,45 @@ void Track::recreatePreRollBuffers()
     orderedPreRollBuffer.clear();
 
     preRollBufferIndex = 0;
+}
+
+void Track::setSettingsExpanded(bool expanded)
+{
+    settingsExpanded = expanded;
+    settingsToggleButton.setButtonText(expanded ? "Hide Settings" : "Show Settings");
+
+    thresholdLabel.setVisible(expanded);
+    thresholdSlider.setVisible(expanded);
+    preRollLabel.setVisible(expanded);
+    preRollSlider.setVisible(expanded);
+    detectionWindowLabel.setVisible(expanded);
+    detectionWindowSlider.setVisible(expanded);
+    crossingsLabel.setVisible(expanded);
+    crossingsSlider.setVisible(expanded);
+    confirmLabel.setVisible(expanded);
+    confirmSlider.setVisible(expanded);
+    silenceLabel.setVisible(expanded);
+    silenceSlider.setVisible(expanded);
+    adaptiveButton.setVisible(expanded);
+    settingsSummaryLabel.setVisible(!expanded);
+
+    resized();
+
+    if (onHeightChanged)
+        onHeightChanged();
+}
+
+void Track::updateSettingsSummary()
+{
+    juce::String summary;
+    summary << "Thr " << juce::String(thresholdSlider.getValue(), 2)
+            << "  |  Window " << juce::String(detectionWindowSlider.getValue(), 2) << "s"
+            << "  |  Crossings " << (int)crossingsSlider.getValue()
+            << "  |  Confirm " << juce::String(confirmSlider.getValue(), 2) << "s"
+            << "  |  Silence " << juce::String(silenceSlider.getValue(), 2) << "s"
+            << "  |  Pre-roll " << juce::String(preRollSlider.getValue(), 2) << "s"
+            << "  |  " << (adaptiveButton.getToggleState() ? "Adaptive" : "Fixed thr.");
+    settingsSummaryLabel.setText(summary, juce::dontSendNotification);
 }
 
 void Track::noteCaptureComplete()

@@ -42,6 +42,18 @@ public:
     bool isRecording() const { return recording; }
     bool isArmed() const { return armed; }
 
+    // Collapsible detector-settings panel - collapsed by default so a page of
+    // many tracks isn't dominated by sliders you rarely touch. Collapsing
+    // changes the track's preferred height, so callers should relayout their
+    // container (see onHeightChanged) whenever this changes.
+    bool getSettingsExpanded() const { return settingsExpanded; }
+    void setSettingsExpanded(bool expanded);
+    int getPreferredHeight() const { return settingsExpanded ? expandedHeight : collapsedHeight; }
+
+    // Called whenever getPreferredHeight() changes (i.e. on expand/collapse) so
+    // the owner (MainComponent) knows to relayout the track list.
+    std::function<void()> onHeightChanged;
+
     // Settings getters for persistence
     juce::String getTrackName() const { return trackName; }
     void setTrackName(const juce::String& name) { trackName = name; trackNameEditor.setText(name, juce::dontSendNotification); }
@@ -105,6 +117,7 @@ private:
     void updateSilenceThreshold();  // recompute silence callback count from seconds
     void updateConfirmThresholds(); // recompute confirm sample counts from confirmDuration/seconds
     void recreatePreRollBuffers();  // (re)allocate pre-roll buffers for the current sample rate
+    void updateSettingsSummary();   // refresh the one-line summary shown when collapsed
     void noteCaptureComplete();     // bump capture counter + label (message thread only)
 
     Microphone& microphone;
@@ -142,6 +155,13 @@ private:
     juce::Label silenceLabel{ {}, "Silence:" };
     juce::Slider silenceSlider;
     juce::ToggleButton adaptiveButton{ "Adaptive thr." };
+
+    // Collapsible detector-settings panel
+    bool settingsExpanded = false;
+    juce::TextButton settingsToggleButton{ "Show Settings" };
+    juce::Label settingsSummaryLabel;  // one-line summary shown in place of the sliders when collapsed
+    static constexpr int expandedHeight = 300;
+    static constexpr int collapsedHeight = 200;
 
     LevelMeter levelMeter;
     SpectrogramComponent spectrogram;
