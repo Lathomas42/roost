@@ -20,6 +20,14 @@
       <FILE id="bp1h5p" name="MainComponent.h" compile="0" resource="0" file="Source/MainComponent.h"/>
       <FILE id="EYGH7t" name="MainComponent.cpp" compile="1" resource="0"
             file="Source/MainComponent.cpp"/>
+      <FILE id="hR3kNp" name="DetectionHistogram.h" compile="0" resource="0"
+            file="Source/DetectionHistogram.h"/>
+      <FILE id="qT8vLm" name="StaticSpectrogramView.h" compile="0" resource="0"
+            file="Source/StaticSpectrogramView.h"/>
+      <FILE id="wZ4nJc" name="HistoryComponent.h" compile="0" resource="0"
+            file="Source/HistoryComponent.h"/>
+      <FILE id="xU2bKe" name="HistoryComponent.cpp" compile="1" resource="0"
+            file="Source/HistoryComponent.cpp"/>
     </GROUP>
   </MAINGROUP>
   <MODULES>

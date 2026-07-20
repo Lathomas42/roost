@@ -25,6 +25,11 @@ public:
 	void saveSettings();
 	void loadSettings();
 
+	// Read by HistoryComponent (a sibling tab) to know where to scan for
+	// past detections - deliberately the only thing History depends on here,
+	// so it stays decoupled from the live Track objects and their lifetime.
+	juce::File getRecordingFolder() const { return recordingFolder; }
+
 private:
 	void addTrack();
 	void removeTrack(Track* track);

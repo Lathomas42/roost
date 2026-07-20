@@ -8,6 +8,7 @@
 
 #include <JuceHeader.h>
 #include "MainComponent.h"
+#include "HistoryComponent.h"
 
 //==============================================================================
 class RoostApplication  : public juce::JUCEApplication
@@ -65,7 +66,21 @@ public:
                               DocumentWindow::allButtons)
         {
             setUsingNativeTitleBar (true);
-            setContentOwned (new MainComponent(), true);
+
+            auto* tabs = new juce::TabbedComponent (juce::TabbedButtonBar::TabsAtTop);
+            auto* liveComponent = new MainComponent();
+            auto backgroundColour = getLookAndFeel().findColour (juce::ResizableWindow::backgroundColourId);
+
+            // MainComponent's own setSize() (in its constructor) no longer determines
+            // the window size now that it's a tab's content rather than the window's
+            // direct content - size the TabbedComponent itself instead (content area
+            // matches MainComponent's original size, plus room for the tab bar).
+            tabs->setSize (liveComponent->getWidth(), liveComponent->getHeight() + 30);
+
+            tabs->addTab ("Live", backgroundColour, liveComponent, true);
+            tabs->addTab ("History", backgroundColour, new HistoryComponent (*liveComponent), true);
+
+            setContentOwned (tabs, true);
 
            #if JUCE_IOS || JUCE_ANDROID
             setFullScreen (true);
