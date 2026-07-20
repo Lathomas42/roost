@@ -10,6 +10,9 @@
 
 #pragma once
 #include <JuceHeader.h>
+#include "SpectrogramColourRamp.h"
+#include <algorithm>
+#include <vector>
 
 class SpectrogramComponent : public juce::Component, private juce::Timer
 {
@@ -224,9 +227,11 @@ public:
 	{
 		// No lock needed - only called from timer thread
 
-		// Perform FFT
+		// Perform FFT (Hann-windowed to cut spectral leakage/smearing that a
+		// bare rectangular window produces)
 		if (++decimationCounter >= decimationFactor)
 		{
+			analysisWindow.multiplyWithWindowingTable(fftData, (size_t)fftSize);
 			forwardFFT.performFrequencyOnlyForwardTransform(fftData);
 			decimationCounter = 0;
 		}
@@ -248,8 +253,40 @@ public:
 		int stretch = currentTimeStretch.load(std::memory_order_relaxed);
 		spectrogramImage.moveImageSection(0, 0, stretch, 0, width - stretch, height);
 
-		// Calculate and draw new columns
-		auto maxLevel = juce::FloatVectorOperations::findMinAndMax(fftData + minBin, maxBin - minBin);
+		// dB-scaled magnitude, referenced against a tracked NOISE FLOOR (this
+		// frame's median dB across the displayed band) rather than this frame's
+		// own max. A peak-tracker was tried first and rejected: after any
+		// sustained quiet stretch it fully decayed down to match the ambient
+		// noise, so the noise itself would start rendering at full brightness
+		// again - the same "bright static" problem, just delayed. A median-based
+		// floor stays correctly low through quiet stretches (song energy
+		// concentrates in a few bins, so the *median* bin stays near background
+		// even mid-song), while genuinely loud/tonal bins still stand out above
+		// it by a wide margin. Slow-ish rise / fast fall (in that direction, not
+		// the other way) means a step up in ambient noise doesn't get read as
+		// signal, but the floor still recovers quickly once things quiet down.
+		medianScratch.assign(fftData + minBin, fftData + maxBin);
+		auto* medianStart = medianScratch.data();
+		auto* medianMid = medianStart + medianScratch.size() / 2;
+		std::nth_element(medianStart, medianMid, medianStart + medianScratch.size());
+		float frameMedianDb = 20.0f * std::log10(*medianMid + 1.0e-9f);
+
+		if (!noiseFloorInitialized)
+		{
+			noiseFloorDb = frameMedianDb; // seed immediately - don't slowly climb from an arbitrary start
+			noiseFloorInitialized = true;
+		}
+		else if (frameMedianDb > noiseFloorDb)
+		{
+			noiseFloorDb += noiseFloorRiseCoeff * (frameMedianDb - noiseFloorDb);
+		}
+		else
+		{
+			noiseFloorDb += noiseFloorFallCoeff * (frameMedianDb - noiseFloorDb);
+		}
+
+		float floorDb = noiseFloorDb;
+		const juce::ColourGradient& ramp = getSpectrogramColourRamp();
 
 		for (int y = 0; y < height; ++y)
 		{
@@ -264,8 +301,9 @@ public:
 			auto fftDataIndex = minBin + (int)(logProportion * (maxBin - minBin));
 			fftDataIndex = juce::jlimit(minBin, maxBin - 1, fftDataIndex);
 
-			auto level = juce::jmap(fftData[fftDataIndex], 0.0f, juce::jmax(maxLevel.getEnd(), 1e-5f), 0.0f, 1.0f);
-			auto colour = juce::Colour::fromHSV(level * 0.7f, 0.9f, level, 1.0f);
+			float db = 20.0f * std::log10(fftData[fftDataIndex] + 1.0e-9f);
+			float level = juce::jlimit(0.0f, 1.0f, (db - floorDb) / dynamicRangeDb);
+			auto colour = ramp.getColourAtPosition((double)level);
 
 			// Fill columns for time stretch
 			for (int x = 0; x < stretch; ++x)
@@ -319,6 +357,7 @@ public:
 		currentEnvelopeValue.store(0.0f, std::memory_order_relaxed);
 		currentEffectiveThreshold.store(0.0f, std::memory_order_relaxed);
 		currentDetectorState.store(0, std::memory_order_relaxed);
+		noiseFloorInitialized = false; // re-seed from the next frame's own median, don't carry over a stale floor
 
 		// Clear the spectrogram image
 		if (spectrogramImage.isValid())
@@ -359,7 +398,20 @@ private:
 	static constexpr int maxAmplitudeHistory = 4096; // Ring buffer size
 
 	juce::dsp::FFT forwardFFT{ fftOrder };
+	juce::dsp::WindowingFunction<float> analysisWindow{ (size_t)fftSize, juce::dsp::WindowingFunction<float>::hann };
 	juce::Image spectrogramImage;
+
+	// Tracked noise floor for spectrogram brightness (timer thread only, no
+	// atomics needed - see drawNextFrameOfSpectrogram). Rise/fall coefficients
+	// are plain per-column IIR blend factors (not time-constant-derived), tuned
+	// empirically: fast enough to converge in about a second, but slow enough
+	// that a brief loud burst doesn't drag the floor up with it.
+	float noiseFloorDb = -100.0f;
+	bool noiseFloorInitialized = false;
+	static constexpr float noiseFloorRiseCoeff = 0.12f;
+	static constexpr float noiseFloorFallCoeff = 0.35f;
+	static constexpr float dynamicRangeDb = 45.0f;
+	std::vector<float> medianScratch; // reused per-frame scratch buffer for the median calculation
 
 	float fifo[fftSize]{};
 	float fftData[2 * fftSize]{};

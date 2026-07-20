@@ -10,6 +10,8 @@
       <FILE id="sRpJ0u" name="LevelMeter.h" compile="0" resource="0" file="Source/LevelMeter.h"/>
       <FILE id="w0ggDS" name="SpectrogramComponent.h" compile="0" resource="0"
             file="Source/SpectrogramComponent.h"/>
+      <FILE id="sRcMp1" name="SpectrogramColourRamp.h" compile="0" resource="0"
+            file="Source/SpectrogramColourRamp.h"/>
       <FILE id="dfDp2n" name="DetectorDefaultsPanel.h" compile="0" resource="0"
             file="Source/DetectorDefaultsPanel.h"/>
       <FILE id="YpRTgi" name="Track.cpp" compile="1" resource="0" file="Source/Track.cpp"/>

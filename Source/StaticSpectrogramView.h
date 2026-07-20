@@ -19,6 +19,7 @@
 
 #pragma once
 #include <JuceHeader.h>
+#include "SpectrogramColourRamp.h"
 
 class StaticSpectrogramView : public juce::Component
 {
@@ -69,23 +70,6 @@ public:
     }
 
 private:
-    // Perceptual "inferno"-style ramp (black -> purple -> magenta -> orange ->
-    // pale yellow) - built once, sampled per pixel via getColourAtPosition().
-    // Reads far better than a raw HSV sweep for audio spectrograms.
-    static const juce::ColourGradient& getColourRamp()
-    {
-        static const juce::ColourGradient ramp = []
-        {
-            juce::ColourGradient g(juce::Colours::black, 0.0f, 0.0f,
-                                    juce::Colour::fromRGB(255, 245, 190), 1.0f, 0.0f, false);
-            g.addColour(0.35, juce::Colour::fromRGB(45, 10, 85));
-            g.addColour(0.60, juce::Colour::fromRGB(185, 30, 90));
-            g.addColour(0.85, juce::Colour::fromRGB(250, 140, 30));
-            return g;
-        }();
-        return ramp;
-    }
-
     void rebuildImage()
     {
         auto width = getWidth();
@@ -166,7 +150,7 @@ private:
         // gets some colour; anything quieter fades to black.
         constexpr float dynamicRangeDb = 70.0f;
         float floorDb = globalMaxDb - dynamicRangeDb;
-        const juce::ColourGradient& ramp = getColourRamp();
+        const juce::ColourGradient& ramp = getSpectrogramColourRamp();
 
         image = juce::Image(juce::Image::RGB, width, height, true);
         image.clear(image.getBounds(), juce::Colours::black);
