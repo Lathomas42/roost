@@ -323,6 +323,10 @@ void MainComponent::saveSettings()
 		trackElement->setAttribute("confirmDuration", track->getConfirmDuration());
 		trackElement->setAttribute("adaptive", track->getAdaptiveEnabled());
 		trackElement->setAttribute("settingsExpanded", track->getSettingsExpanded());
+		trackElement->setAttribute("useSongDetector", track->getUseSongDetector());
+		trackElement->setAttribute("snrMargin", track->getSnrMargin());
+		trackElement->setAttribute("minSyllables", track->getMinSyllables());
+		trackElement->setAttribute("boutGap", track->getBoutGap());
 	}
 
 	// Create directory if needed
@@ -400,6 +404,12 @@ void MainComponent::loadSettings()
 			track->setSilenceValue((float)trackElement->getDoubleAttribute("silenceDuration", 0.3));
 			track->setConfirmValue((float)trackElement->getDoubleAttribute("confirmDuration", 0.25));
 			track->setAdaptiveEnabledValue(trackElement->getBoolAttribute("adaptive", true));
+			track->setSnrMarginValue((float)trackElement->getDoubleAttribute("snrMargin", SongDetector::DEFAULT_SNR_MARGIN_DB));
+			track->setMinSyllablesValue(trackElement->getIntAttribute("minSyllables", SongDetector::DEFAULT_MIN_SYLLABLES));
+			track->setBoutGapValue((float)trackElement->getDoubleAttribute("boutGap", SongDetector::DEFAULT_BOUT_GAP));
+			// Default false: an existing rig keeps the detector it was running
+			// until the A/B is deliberately switched over.
+			track->setUseSongDetectorValue(trackElement->getBoolAttribute("useSongDetector", false));
 			track->setSettingsExpanded(trackElement->getBoolAttribute("settingsExpanded", false));
 			track->setRecordingFolder(recordingFolder);
 			track->setSize(760, track->getPreferredHeight());

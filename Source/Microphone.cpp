@@ -59,15 +59,15 @@ void Microphone::audioDeviceIOCallbackWithContext(const float* const* inputChann
     callbackCounter.fetch_add(1, std::memory_order_relaxed);
     lastCallbackTime = juce::Time::getCurrentTime();
 
-    // Make a local copy of listeners to minimize lock time and prevent deadlock
-    std::vector<ListenerInfo> localListeners;
-    {
-        juce::ScopedLock lock(listenerLock);
-        localListeners = listeners;
-    }
-    // Lock is now released before processing listeners
+    // Hold listenerLock across the whole dispatch, not just while reading the list.
+    // This is the lifetime guarantee removeListener() depends on: it can't return
+    // until an in-flight callback has finished, so a listener that has been removed
+    // (a Track being destroyed) is never called on freed memory. Dispatching from a
+    // copy taken outside the lock allowed exactly that. It also keeps the audio
+    // thread from heap-allocating a std::vector on every callback.
+    juce::ScopedLock lock(listenerLock);
 
-    for (const auto& listenerInfo : localListeners)
+    for (const auto& listenerInfo : listeners)
     {
         if (listenerInfo.channelNumber < numInputChannels && 
             inputChannelData[listenerInfo.channelNumber] != nullptr)
@@ -89,7 +89,7 @@ void Microphone::audioDeviceIOCallbackWithContext(const float* const* inputChann
         DBG("!!! SLOW AUDIO CALLBACK !!!");
         DBG("  Callback time: " + juce::String(elapsedMs, 2) + " ms");
         DBG("  Buffer time: " + juce::String(bufferTimeMs, 2) + " ms");
-        DBG("  Listeners: " + juce::String((int)localListeners.size()));
+        DBG("  Listeners: " + juce::String((int)listeners.size()));
     }
 }
 

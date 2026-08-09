@@ -4,6 +4,7 @@
 #include "Microphone.h"
 #include "Track.h"
 #include "SoundDetector.h"
+#include "SongDetector.h"
 #include "DetectorDefaultsPanel.h"
 
 //==============================================================================
