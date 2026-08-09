@@ -154,6 +154,19 @@ public:
         boutGapSlider.setValue(value, juce::dontSendNotification);
         songDetector.setBoutGap(value);
     }
+    // Total syllables a bout must accumulate before it is committed to a file.
+    // Measured on 2.4 min of real no-song audio at 24 dB SNR margin: false bouts
+    // are short and sparse (median 0.27 s, 5 syllables) where song bouts run
+    // 0.5-5.8 s and 4-56 syllables. Requiring 8 removed 77% of false bouts;
+    // 10 removed 89%. Both cost the sparsest real song in the sample, which
+    // only ever reached 4 syllables - hence a slider, not a constant.
+    int getMinBoutSyllables() const { return (int)minBoutSyllablesSlider.getValue(); }
+    void setMinBoutSyllablesValue(int value)
+    {
+        juce::ScopedLock lock(recordingLock);
+        minBoutSyllablesSlider.setValue(value, juce::dontSendNotification);
+        minBoutSyllables = value;
+    }
 
     void audioDataReceived(int channelNum, const float* samples, int numSamples) override;
     void microphoneStarted(double sampleRate, int blockSize) override;
@@ -224,12 +237,14 @@ private:
     juce::Slider minSyllablesSlider;
     juce::Label boutGapLabel{ {}, "Bout gap:" };
     juce::Slider boutGapSlider;
+    juce::Label minBoutSyllablesLabel{ {}, "Bout syll.:" };
+    juce::Slider minBoutSyllablesSlider;
 
     // Collapsible detector-settings panel
     bool settingsExpanded = false;
     juce::TextButton settingsToggleButton{ "Show Settings" };
     juce::Label settingsSummaryLabel;  // one-line summary shown in place of the sliders when collapsed
-    static constexpr int expandedHeight = 335;   // one extra row for the syllable-detector controls
+    static constexpr int expandedHeight = 365;   // two extra rows for the syllable-detector controls
     static constexpr int collapsedHeight = 200;
 
     LevelMeter levelMeter;
@@ -285,6 +300,21 @@ private:
                                            // reaching confirmActiveSamplesNeeded
     int candidateActiveSamples = 0;       // accumulated "detector fired" samples this episode
     int candidateElapsedSamples = 0;      // total samples elapsed since candidate onset
+
+    // Syllable-detector confirmation. The crossing counter's gate accumulates
+    // "detector fired" time; the syllable detector fires once per bout, so for
+    // it the equivalent is time spent with the bout still alive, plus the
+    // syllable count the bout has reached. See audioDataReceived().
+    int minBoutSyllables = 10;
+    int candidateSyllables = 0;           // high-water mark of getSyllablesThisBout()
+    int maxCandidateSamples = 0;          // hard cap on a syllable-detector candidate
+
+    // A real song bout can run for several seconds before it accumulates enough
+    // syllables to commit, and every one of those seconds has to be held in the
+    // bounded candidate buffer. This is the cap, and what that buffer is sized
+    // from - generous, because the bout ending is the normal way a candidate is
+    // abandoned, not this.
+    static constexpr double maxCandidateSeconds = 10.0;
     static constexpr float confirmPatienceMultiplier = 4.0f; // patience = confirmDuration * this...
     static constexpr float confirmPatienceMinSeconds = 1.0f; // ...but never less than this
 

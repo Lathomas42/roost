@@ -204,6 +204,22 @@ Track::Track(Microphone& mic, int channelNum)
 		updateSettingsSummary();
 	};
 
+	addAndMakeVisible(minBoutSyllablesLabel);
+
+	addAndMakeVisible(minBoutSyllablesSlider);
+	minBoutSyllablesSlider.setRange(4, 40, 1);
+	minBoutSyllablesSlider.setValue(minBoutSyllables);
+	minBoutSyllablesSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 50, 20);
+	minBoutSyllablesSlider.setTooltip("Total syllables a bout must reach before a file is saved. "
+	                                   "The strongest filter available: measured on real no-song "
+	                                   "audio, 8 removed 77% of false triggers and 10 removed 90%. "
+	                                   "Set to 4 to disable.");
+	minBoutSyllablesSlider.onValueChange = [this]()
+	{
+		setMinBoutSyllablesValue((int)minBoutSyllablesSlider.getValue());
+		updateSettingsSummary();
+	};
+
 	addAndMakeVisible(settingsToggleButton);
 	settingsToggleButton.setTooltip("Show/hide the detector tuning sliders for this track");
 	settingsToggleButton.onClick = [this]() { setSettingsExpanded(!settingsExpanded); };
@@ -315,10 +331,15 @@ void Track::resized()
 		snrMarginSlider.setBounds(songRow.removeFromLeft(120));
 		songRow.removeFromLeft(10);
 		minSyllablesLabel.setBounds(songRow.removeFromLeft(65));
-		minSyllablesSlider.setBounds(songRow.removeFromLeft(95));
-		songRow.removeFromLeft(10);
-		boutGapLabel.setBounds(songRow.removeFromLeft(65));
-		boutGapSlider.setBounds(songRow);
+		minSyllablesSlider.setBounds(songRow);
+
+		bounds.removeFromTop(5);
+		auto songRow2 = bounds.removeFromTop(25);
+		minBoutSyllablesLabel.setBounds(songRow2.removeFromLeft(70));
+		minBoutSyllablesSlider.setBounds(songRow2.removeFromLeft(120));
+		songRow2.removeFromLeft(10);
+		boutGapLabel.setBounds(songRow2.removeFromLeft(65));
+		boutGapSlider.setBounds(songRow2.removeFromLeft(120));
 
 		bounds.removeFromTop(5);
 	}
@@ -399,6 +420,7 @@ void Track::applyDetectorSettings()
     songDetector.setSnrMarginDb((float)snrMarginSlider.getValue());
     songDetector.setMinSyllables((int)minSyllablesSlider.getValue());
     songDetector.setBoutGap((float)boutGapSlider.getValue());
+    minBoutSyllables = (int)minBoutSyllablesSlider.getValue();
 
     spectrogram.setAmplitudeThreshold(thr);
 
@@ -453,7 +475,11 @@ void Track::recreatePreRollBuffers()
     // audio already was while a file was still being created.
     updateConfirmThresholds();
     int fileCreationHeadroom = (int)(currentSampleRate * preFileHeadroomSeconds);
-    int headroom = confirmPatienceSamples + fileCreationHeadroom;
+    // Whichever detector is selected, the buffer has to cover the longest
+    // candidate either can produce - the syllable detector's is much longer,
+    // and the selector can be flipped at any time without a resize.
+    maxCandidateSamples = (int)(currentSampleRate * maxCandidateSeconds);
+    int headroom = juce::jmax(confirmPatienceSamples, maxCandidateSamples) + fileCreationHeadroom;
     orderedPreRollBuffer.setSize(1, bufferSize + headroom);
     orderedPreRollBuffer.clear();
 
@@ -519,6 +545,8 @@ void Track::setSettingsExpanded(bool expanded)
     minSyllablesSlider.setVisible(expanded);
     boutGapLabel.setVisible(expanded);
     boutGapSlider.setVisible(expanded);
+    minBoutSyllablesLabel.setVisible(expanded);
+    minBoutSyllablesSlider.setVisible(expanded);
     settingsSummaryLabel.setVisible(!expanded);
 
     resized();
@@ -538,6 +566,8 @@ void Track::updateSettingsSummary()
     {
         summary << "Syllables  |  SNR " << juce::String(snrMarginSlider.getValue(), 0) << " dB"
                 << "  |  Min syll. " << (int)minSyllablesSlider.getValue()
+                << "  |  Bout syll. " << (int)minBoutSyllablesSlider.getValue()
+                << "  |  Confirm " << juce::String(confirmSlider.getValue(), 2) << "s"
                 << "  |  Bout gap " << juce::String(boutGapSlider.getValue(), 2) << "s";
     }
     else
@@ -645,6 +675,7 @@ void Track::setArmed(bool shouldArm)
             candidate = false;
             candidateActiveSamples = 0;
             candidateElapsedSamples = 0;
+            candidateSyllables = 0;
             recordedSamples = 0;
             silenceCounter = 0;
             silenceStartSample = 0;
@@ -768,11 +799,23 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
 
         bool detectorFired = useSong ? syllablesFired : crossingsFired;
 
-        // The syllable detector's own decision rule already IS a confirmation -
-        // it will not fire without several syllables at plausible spacing - so
-        // stacking the candidate/confirm gate on top of it would only add
-        // latency for no selectivity. The crossing counter still needs it.
-        const int confirmNeeded = useSong ? 0 : confirmActiveSamplesNeeded;
+        // Confirmation gate. Both detectors get one; what counts as "still
+        // active" differs because the two report differently.
+        //
+        //   crossings  fires repeatedly while it likes the audio, so the gate
+        //              accumulates fired-block time (the original behaviour).
+        //   syllables  fires ONCE per bout, so the equivalent is time spent
+        //              with the bout still alive.
+        //
+        // Bypassing this for the syllable detector was a mistake: its own rule
+        // (4 syllables inside 1 s) turned out to be met constantly by cage
+        // noise, and with no gate every one of those became a file. Measured on
+        // 2.4 min of real no-song audio at 24 dB, false bouts have a median
+        // span of 0.27 s and 5 syllables, where real song bouts run 0.5-5.8 s
+        // and 4-56 syllables - so bout persistence, and especially total
+        // syllable count, is what actually separates them.
+        const int confirmNeeded = confirmActiveSamplesNeeded;
+        const bool boutStillAlive = useSong ? songDetector.isBoutActive() : detectorFired;
 
         // Set when a candidate is confirmed on this exact callback, so the
         // "recording" block below doesn't also append this block's samples to
@@ -796,6 +839,7 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
                 candidate = true;
                 candidateActiveSamples = numSamples;  // this block already qualified
                 candidateElapsedSamples = numSamples;
+                candidateSyllables = useSong ? songDetector.getSyllablesThisBout() : 0;
                 overrunReported = false;
 
                 // Snapshot the pre-roll now, into the ordered buffer. The
@@ -842,10 +886,33 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
             }
 
             candidateElapsedSamples += numSamples;
-            if (detectorFired)
+            if (boutStillAlive)
                 candidateActiveSamples += numSamples;
 
-            if (candidateActiveSamples >= confirmNeeded)
+            // getSyllablesThisBout() resets to 0 the moment the bout ends, so
+            // keep the high-water mark rather than reading it at commit time.
+            if (useSong)
+                candidateSyllables = juce::jmax(candidateSyllables,
+                                                 songDetector.getSyllablesThisBout());
+
+            const bool syllableGateMet = !useSong || candidateSyllables >= minBoutSyllables;
+            // A bout that has already ended can never reach the syllable count,
+            // so give up immediately instead of waiting out the patience timer.
+            const bool boutGaveUp = useSong && !songDetector.isBoutActive() && !syllableGateMet;
+
+            // The crossing counter's patience is a short fixed window, because
+            // it re-fires continuously while it likes the audio. The syllable
+            // detector's candidate lasts as long as the bout does, and a real
+            // bout can take several seconds to reach the syllable count - so
+            // its only real limits are the bout ending (boutGaveUp, above) and
+            // the bounded candidate buffer. Using the short window here would
+            // abandon exactly the long bouts worth keeping.
+            // jmax guards the case where recreatePreRollBuffers() has not run yet
+            // (no sample rate); a zero cap would abandon every candidate instantly.
+            const int patienceNeeded = useSong ? juce::jmax(1, maxCandidateSamples)
+                                               : confirmPatienceSamples;
+
+            if (candidateActiveSamples >= confirmNeeded && syllableGateMet)
             {
                 // Confirmed! Commit to a file - everything buffered since the
                 // original trigger (pre-roll + candidate audio) gets flushed to
@@ -865,7 +932,7 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
                     statusLabel.setText("Recording (triggered)...", juce::dontSendNotification);
                 });
             }
-            else if (candidateElapsedSamples >= confirmPatienceSamples)
+            else if (boutGaveUp || candidateElapsedSamples >= patienceNeeded)
             {
                 // Never sustained long enough - abandon. Nothing gets written
                 // to disk, unlike before, where a single qualifying window was
@@ -874,7 +941,13 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
                 waitingForTrigger = true;
                 preRollPending = false;
                 preRollPendingSamples = 0;
+                candidateSyllables = 0;
                 overrunReported = false;
+
+                // The pre-roll ring was left untouched through the candidate
+                // phase, so what it holds predates this episode. Drop it rather
+                // than let a rejected bout leak into the next capture.
+                preRollValidSamples = 0;
 
                 juce::MessageManager::callAsync([this]()
                 {

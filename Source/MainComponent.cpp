@@ -327,6 +327,7 @@ void MainComponent::saveSettings()
 		trackElement->setAttribute("snrMargin", track->getSnrMargin());
 		trackElement->setAttribute("minSyllables", track->getMinSyllables());
 		trackElement->setAttribute("boutGap", track->getBoutGap());
+		trackElement->setAttribute("minBoutSyllables", track->getMinBoutSyllables());
 	}
 
 	// Create directory if needed
@@ -407,6 +408,7 @@ void MainComponent::loadSettings()
 			track->setSnrMarginValue((float)trackElement->getDoubleAttribute("snrMargin", SongDetector::DEFAULT_SNR_MARGIN_DB));
 			track->setMinSyllablesValue(trackElement->getIntAttribute("minSyllables", SongDetector::DEFAULT_MIN_SYLLABLES));
 			track->setBoutGapValue((float)trackElement->getDoubleAttribute("boutGap", SongDetector::DEFAULT_BOUT_GAP));
+			track->setMinBoutSyllablesValue(trackElement->getIntAttribute("minBoutSyllables", 10));
 			// Default false: an existing rig keeps the detector it was running
 			// until the A/B is deliberately switched over.
 			track->setUseSongDetectorValue(trackElement->getBoolAttribute("useSongDetector", false));
