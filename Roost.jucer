@@ -10,6 +10,7 @@
       <FILE id="Sd9Qm2" name="SongDetector.cpp" compile="1" resource="0"
             file="Source/SongDetector.cpp"/>
       <FILE id="Sd9Qm3" name="SongDetector.h" compile="0" resource="0" file="Source/SongDetector.h"/>
+      <FILE id="Sa4Kt7" name="SongAnalysis.h" compile="0" resource="0" file="Source/SongAnalysis.h"/>
       <FILE id="sRpJ0u" name="LevelMeter.h" compile="0" resource="0" file="Source/LevelMeter.h"/>
       <FILE id="w0ggDS" name="SpectrogramComponent.h" compile="0" resource="0"
             file="Source/SpectrogramComponent.h"/>

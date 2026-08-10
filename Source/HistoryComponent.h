@@ -22,8 +22,10 @@
 #include <JuceHeader.h>
 #include <map>
 #include <set>
+#include <memory>
 #include "MainComponent.h"
 #include "DetectionHistogram.h"
+#include "SongAnalysis.h"
 #include "SongDetector.h"
 #include "StaticSpectrogramView.h"
 
@@ -69,12 +71,15 @@ private:
     // whole file, so it runs on a pool and the row shows a placeholder until the
     // result lands. Results are cached by path so the 30 s rescan - which rebuilds
     // allDetectionsForTrack from scratch - doesn't discard the work.
-    int  syllablesFor(const juce::File& f);   // -1 while pending
+    // Null while the background pass is still running. The whole analysis is
+    // cached, not just the count, because the preview panel draws the same
+    // per-frame traces - computing it twice would double the work for no reason.
+    std::shared_ptr<const SongAnalysis> analysisFor(const juce::File& f);
     void clearSyllableCache();                // after the SNR margin changes
 
     juce::ThreadPool analysisPool{ 2 };
     juce::CriticalSection cacheLock;
-    std::map<juce::String, int> syllableCache;   // full path -> syllables
+    std::map<juce::String, std::shared_ptr<const SongAnalysis>> syllableCache;
     std::set<juce::String> analysisInFlight;
     // Bumped whenever the SNR margin changes. A job already running carries the
     // old margin, and waiting for it would block the message thread mid-drag, so
@@ -102,6 +107,7 @@ private:
     juce::ListBox detectionListBox{ "Detections", this };
     juce::Label detailLabel;
     StaticSpectrogramView spectrogramView;
+    juce::File previewedFile;   // so a late-arriving analysis can update the preview
 
     // Full recursive scan for the selected box, newest first. Listing/probing
     // is capped (see maxListedDetections) so a box with years of history

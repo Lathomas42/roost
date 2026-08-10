@@ -40,6 +40,15 @@ HistoryComponent::HistoryComponent(MainComponent& mainComponentToWatch)
     {
         clearSyllableCache();
         detectionListBox.repaint();
+
+        // Drop the stale overlay immediately rather than leaving the old gate
+        // drawn under a new margin; re-requesting queues the recompute, and the
+        // preview is filled back in when it lands.
+        if (previewedFile.existsAsFile())
+        {
+            spectrogramView.setAnalysis(nullptr);
+            spectrogramView.setAnalysis(analysisFor(previewedFile));
+        }
     };
 
     addAndMakeVisible(rangeSelector);
@@ -184,6 +193,7 @@ void HistoryComponent::rescanDetections()
         rebuildHourlyHistogram();
         detectionListBox.updateContent();
         detailLabel.setText("Select a detection to preview", juce::dontSendNotification);
+        previewedFile = juce::File();
         spectrogramView.clear();
         return;
     }
@@ -286,44 +296,7 @@ void HistoryComponent::probeDurationIfNeeded(Detection& d)
         d.durationSeconds = 0.0;
 }
 
-// Runs the real detector over a whole file. Deliberately not a reimplementation:
-// SongDetector is fed the samples exactly as the audio thread would feed them, so
-// the count here cannot drift from the count the live gate uses.
-static int analyseSyllables(const juce::File& file, float snrMarginDb)
-{
-    juce::AudioFormatManager formatManager;
-    formatManager.registerBasicFormats();
-
-    std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(file));
-    if (reader == nullptr || reader->sampleRate <= 0.0 || reader->lengthInSamples <= 0)
-        return 0;
-
-    SongDetector detector;
-    detector.setSamplingRate(reader->sampleRate);
-    detector.setSnrMarginDb(snrMarginDb);
-
-    // Same safety cap as StaticSpectrogramView - review clips are seconds long,
-    // this only guards against something unexpectedly huge.
-    const juce::int64 total = juce::jmin(reader->lengthInSamples,
-                                          (juce::int64)(reader->sampleRate * 60.0 * 5));
-
-    const int blockSize = 4096;
-    juce::AudioBuffer<float> block(1, blockSize);
-
-    for (juce::int64 pos = 0; pos < total;)
-    {
-        const int n = (int)juce::jmin((juce::int64)blockSize, total - pos);
-        reader->read(&block, 0, n, pos, true, false);
-        detector.processBuffer(block.getReadPointer(0), n);
-        pos += n;
-    }
-
-    // maxBout, not total: this is the number Track's minBoutSyllables gate
-    // compares against, so it is the one to calibrate that control against.
-    return detector.getMaxBoutSyllables();
-}
-
-int HistoryComponent::syllablesFor(const juce::File& f)
+std::shared_ptr<const SongAnalysis> HistoryComponent::analysisFor(const juce::File& f)
 {
     const juce::String key = f.getFullPathName();
 
@@ -334,7 +307,7 @@ int HistoryComponent::syllablesFor(const juce::File& f)
             return it->second;
 
         if (analysisInFlight.count(key) > 0)
-            return -1;                       // already queued - draw the placeholder
+            return nullptr;                  // already queued - draw the placeholder
 
         analysisInFlight.insert(key);
     }
@@ -345,7 +318,7 @@ int HistoryComponent::syllablesFor(const juce::File& f)
 
     analysisPool.addJob([this, safeThis, f, key, snr, generation]()
     {
-        const int count = analyseSyllables(f, snr);
+        auto result = std::make_shared<const SongAnalysis>(SongAnalysis::fromFile(f, snr));
 
         {
             const juce::ScopedLock sl(cacheLock);
@@ -357,20 +330,27 @@ int HistoryComponent::syllablesFor(const juce::File& f)
                 return;
 
             analysisInFlight.erase(key);
-            syllableCache[key] = count;
+            syllableCache[key] = result;
         }
 
         // The pool is drained in the destructor before members go away, so the
         // capture above stays valid for the job itself - but this hop lands
         // later, on the message thread, where the component may already be gone.
-        juce::MessageManager::callAsync([safeThis]()
+        juce::MessageManager::callAsync([safeThis, key]()
         {
             if (auto* self = safeThis.getComponent())
+            {
                 self->detectionListBox.repaint();
+
+                // If this is the clip currently being previewed, the overlay was
+                // drawn before the analysis existed - push it in now.
+                if (self->previewedFile.getFullPathName() == key)
+                    self->spectrogramView.setAnalysis(self->analysisFor(self->previewedFile));
+            }
         });
     });
 
-    return -1;
+    return nullptr;
 }
 
 void HistoryComponent::clearSyllableCache()
@@ -403,7 +383,8 @@ void HistoryComponent::paintListBoxItem(int rowNumber, juce::Graphics& g, int wi
     auto& d = allDetectionsForTrack.getReference(rowNumber);
     probeDurationIfNeeded(d); // cheap (header-only read), lazy so only visible rows are probed
 
-    const int syllables = syllablesFor(d.file); // -1 until the background pass lands
+    auto analysis = analysisFor(d.file);        // null until the background pass lands
+    const int syllables = analysis ? analysis->maxBoutSyllables : -1;
 
     g.setFont(13.0f);
 
@@ -450,13 +431,18 @@ void HistoryComponent::listBoxItemClicked(int row, const juce::MouseEvent&)
 
     auto& d = allDetectionsForTrack.getReference(row);
 
-    const int syllables = syllablesFor(d.file);
+    auto analysis = analysisFor(d.file);
+
     juce::String detail = d.file.getFileName()
                           + "  (" + d.timestamp.formatted("%Y-%m-%d %H:%M:%S") + ")";
-    if (syllables >= 0)
-        detail << "   -   " << syllables << " syllables at "
+    if (analysis != nullptr)
+        detail << "   -   " << analysis->maxBoutSyllables << " syllables in longest bout, "
+               << analysis->totalSyllables << " total, at "
                << juce::String(snrMarginSlider.getValue(), 0) << " dB margin";
 
     detailLabel.setText(detail, juce::dontSendNotification);
+
+    previewedFile = d.file;
     spectrogramView.setFile(d.file);
+    spectrogramView.setAnalysis(analysis);   // may be null; filled in when the pass lands
 }

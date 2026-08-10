@@ -127,6 +127,10 @@ public:
     float getSnrMarginDb() const { return snrMarginDb; }
     int   getMinSyllables() const { return minSyllables; }
     float getBoutGap() const { return boutGapSeconds; }
+    // Samples per analysis frame. Offline callers feed the detector one hop at a
+    // time so the per-frame diagnostics below can be sampled at full resolution
+    // instead of once per arbitrary block (see SongAnalysis).
+    int   getHopSamples() const { return hopSamples; }
 
     //==========================================================================
     // Audio thread.

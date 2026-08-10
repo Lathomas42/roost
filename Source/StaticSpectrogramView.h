@@ -19,7 +19,11 @@
 
 #pragma once
 #include <JuceHeader.h>
+#include <algorithm>
+#include <memory>
+#include <vector>
 #include "SpectrogramColourRamp.h"
+#include "SongAnalysis.h"
 
 class StaticSpectrogramView : public juce::Component
 {
@@ -32,10 +36,27 @@ public:
         rebuildImage();
     }
 
+    // Detector trace for the clip currently shown. Optional: with no analysis the
+    // view is just the spectrogram it always was. Shared rather than copied
+    // because HistoryComponent caches these and they are not small.
+    void setAnalysis(std::shared_ptr<const SongAnalysis> a)
+    {
+        const bool hadPanel = !getTracePanelArea().isEmpty();
+        analysis = std::move(a);
+
+        // Gaining or losing the trace panel changes the spectrogram's height, so
+        // the image has to be rebuilt at the new size rather than stretched.
+        if (hadPanel != !getTracePanelArea().isEmpty())
+            rebuildImage();
+        else
+            repaint();
+    }
+
     void clear()
     {
         currentFile = juce::File();
         image = juce::Image();
+        analysis.reset();
         repaint();
     }
 
@@ -48,9 +69,11 @@ public:
     {
         g.fillAll(juce::Colours::black);
 
+        auto specArea = getSpectrogramArea();
+
         if (image.isValid())
         {
-            g.drawImage(image, getLocalBounds().toFloat());
+            g.drawImage(image, specArea.toFloat());
         }
         else
         {
@@ -58,18 +81,136 @@ public:
             g.setFont(13.0f);
             g.drawText(currentFile.existsAsFile() ? "Could not render this file" : "Select a detection to preview",
                        getLocalBounds(), juce::Justification::centred);
+            return;
         }
 
-        if (image.isValid())
-        {
-            g.setColour(juce::Colours::white);
-            g.setFont(10.0f);
-            g.drawText("8 kHz", 2, 2, 50, 12, juce::Justification::left);
-            g.drawText("500 Hz", 2, getHeight() - 14, 60, 12, juce::Justification::left);
-        }
+        g.setColour(juce::Colours::white);
+        g.setFont(10.0f);
+        g.drawText("8 kHz", specArea.getX() + 2, specArea.getY() + 2, 50, 12, juce::Justification::left);
+        g.drawText("500 Hz", specArea.getX() + 2, specArea.getBottom() - 14, 60, 12, juce::Justification::left);
+
+        drawDetectorPanel(g);
     }
 
 private:
+    // The trace panel only appears when there is an analysis to draw, so a clip
+    // with none keeps the full-height spectrogram it always had.
+    static constexpr int tracePanelHeight = 96;
+
+    juce::Rectangle<int> getSpectrogramArea() const
+    {
+        auto b = getLocalBounds();
+        if (analysis && analysis->isValid() && b.getHeight() > tracePanelHeight * 2)
+            b.removeFromBottom(tracePanelHeight);
+        return b;
+    }
+
+    juce::Rectangle<int> getTracePanelArea() const
+    {
+        auto b = getLocalBounds();
+        if (analysis && analysis->isValid() && b.getHeight() > tracePanelHeight * 2)
+            return b.removeFromBottom(tracePanelHeight);
+        return {};
+    }
+
+    // Band energy against the gate the SNR margin implies, on a dB axis. This is
+    // the view that makes the margin a decision you can see rather than a number
+    // you guess: the gate is drawn through the song, so which syllables clear it
+    // (and which are about to stop clearing it) is directly readable.
+    void drawDetectorPanel(juce::Graphics& g)
+    {
+        auto area = getTracePanelArea();
+        if (area.isEmpty() || analysis == nullptr || !analysis->isValid())
+            return;
+
+        const auto& a = *analysis;
+        const int n = (int)a.frameDb.size();
+
+        g.setColour(juce::Colour::fromRGB(14, 16, 22));
+        g.fillRect(area);
+        g.setColour(juce::Colours::darkgrey.withAlpha(0.6f));
+        g.drawLine((float)area.getX(), (float)area.getY(),
+                   (float)area.getRight(), (float)area.getY(), 1.0f);
+
+        // Range from the tracked floor up to the loudest frame, with headroom, so
+        // the gate always sits somewhere readable regardless of recording level.
+        float lo = *std::min_element(a.noiseFloorDb.begin(), a.noiseFloorDb.end());
+        float hi = *std::max_element(a.frameDb.begin(), a.frameDb.end());
+        if (!std::isfinite(lo) || !std::isfinite(hi) || hi - lo < 6.0f)
+        {
+            lo = (std::isfinite(lo) ? lo : -90.0f);
+            hi = lo + 30.0f;
+        }
+        lo -= 4.0f; hi += 4.0f;
+
+        auto yFor = [&](float db)
+        {
+            const float t = juce::jlimit(0.0f, 1.0f, (db - lo) / (hi - lo));
+            return (float)area.getBottom() - t * (float)area.getHeight();
+        };
+        auto xFor = [&](int frame)
+        {
+            return (float)area.getX() + (float)frame / (float)juce::jmax(1, n - 1)
+                                          * (float)area.getWidth();
+        };
+
+        // Bout shading, on both panels - shows what would actually be recorded.
+        auto spec = getSpectrogramArea();
+        g.setColour(juce::Colours::limegreen.withAlpha(0.13f));
+        for (int i = 0; i < n;)
+        {
+            if (a.inBout[(size_t)i] == 0) { ++i; continue; }
+            int j = i;
+            while (j < n && a.inBout[(size_t)j] != 0) ++j;
+            const float x0 = xFor(i), x1 = xFor(j - 1);
+            g.fillRect(x0, (float)area.getY(), juce::jmax(1.0f, x1 - x0), (float)area.getHeight());
+            g.fillRect(x0, (float)spec.getY(), juce::jmax(1.0f, x1 - x0), (float)spec.getHeight());
+            i = j;
+        }
+
+        auto stroke = [&](const std::vector<float>& v, juce::Colour c, float thickness)
+        {
+            juce::Path p;
+            for (int i = 0; i < n; ++i)
+            {
+                const float x = xFor(i), y = yFor(v[(size_t)i]);
+                if (i == 0) p.startNewSubPath(x, y); else p.lineTo(x, y);
+            }
+            g.setColour(c);
+            g.strokePath(p, juce::PathStrokeType(thickness));
+        };
+
+        stroke(a.frameDb, juce::Colour::fromRGB(77, 208, 225), 1.0f);            // energy
+        stroke(a.noiseFloorDb, juce::Colours::grey.withAlpha(0.7f), 0.9f);       // tracked floor
+        stroke(a.gateDb, juce::Colour::fromRGB(255, 183, 77), 1.6f);            // the gate
+
+        // Syllable onsets, ticked on both panels so they can be matched against
+        // the harmonic stacks above.
+        g.setColour(juce::Colour::fromRGB(105, 240, 174).withAlpha(0.85f));
+        for (int f : a.onsetFrames)
+        {
+            const float x = xFor(f);
+            g.drawLine(x, (float)area.getY(), x, (float)area.getBottom(), 1.0f);
+            g.drawLine(x, (float)spec.getBottom() - 8.0f, x, (float)spec.getBottom(), 1.4f);
+        }
+
+        g.setFont(10.0f);
+        g.setColour(juce::Colour::fromRGB(255, 183, 77));
+        g.drawText("gate = floor + " + juce::String(a.snrMarginDb, 0) + " dB",
+                   area.getX() + 4, area.getY() + 2, 170, 12, juce::Justification::left);
+
+        g.setColour(juce::Colour::fromRGB(105, 240, 174));
+        g.drawText(juce::String(a.maxBoutSyllables) + " syll in longest bout  ("
+                   + juce::String(a.totalSyllables) + " total)",
+                   area.getRight() - 210, area.getY() + 2, 206, 12, juce::Justification::right);
+
+        g.setColour(juce::Colours::grey);
+        g.drawText(juce::String(hi, 0) + " dB", area.getX() + 4, area.getY() + 14, 60, 12,
+                   juce::Justification::left);
+        g.drawText(juce::String(lo, 0) + " dB", area.getX() + 4, area.getBottom() - 14, 60, 12,
+                   juce::Justification::left);
+    }
+
     static constexpr float minMagnitude = 1.0e-9f;
     static constexpr float silenceDb = -180.0f;
 
@@ -85,8 +226,11 @@ private:
 
     void rebuildImage()
     {
-        auto width = getWidth();
-        auto height = getHeight();
+        // Sized to the spectrogram area, not the whole component, so the trace
+        // panel below isn't stretched into.
+        auto specArea = getSpectrogramArea();
+        auto width = specArea.getWidth();
+        auto height = specArea.getHeight();
 
         if (width <= 0 || height <= 0 || !currentFile.existsAsFile())
         {
@@ -204,6 +348,7 @@ private:
 
     juce::File currentFile;
     juce::Image image;
+    std::shared_ptr<const SongAnalysis> analysis;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(StaticSpectrogramView)
 };
