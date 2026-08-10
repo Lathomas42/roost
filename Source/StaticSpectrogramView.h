@@ -70,6 +70,19 @@ public:
     }
 
 private:
+    static constexpr float minMagnitude = 1.0e-9f;
+    static constexpr float silenceDb = -180.0f;
+
+    // Matches SpectrogramComponent::magnitudeToDb - see the note there. `x + 1e-9f`
+    // yields -inf for zero and NaN for anything negative, and NaN survives jlimit
+    // to paint the top (near-white) end of the ramp.
+    static float magnitudeToDb(float magnitude) noexcept
+    {
+        if (!std::isfinite(magnitude) || magnitude <= minMagnitude)
+            return silenceDb;
+        return 20.0f * std::log10(magnitude);
+    }
+
     void rebuildImage()
     {
         auto width = getWidth();
@@ -140,7 +153,7 @@ private:
             for (int b = 0; b < numBins; ++b)
             {
                 float magnitude = fftData[(size_t)(minBin + b)];
-                float db = 20.0f * std::log10(magnitude + 1.0e-9f);
+                float db = magnitudeToDb(magnitude);
                 dbValues[(size_t)x * (size_t)numBins + (size_t)b] = db;
                 globalMaxDb = juce::jmax(globalMaxDb, db);
             }
@@ -149,6 +162,18 @@ private:
         // Everything within dynamicRangeDb of the loudest moment in the clip
         // gets some colour; anything quieter fades to black.
         constexpr float dynamicRangeDb = 70.0f;
+
+        // A digitally silent (or near-silent) clip puts every bin at the dB floor,
+        // which would make floorDb lower still and stretch that flat nothing across
+        // the entire ramp - rendering the clip solid pale-yellow rather than black.
+        if (!std::isfinite(globalMaxDb) || globalMaxDb <= silenceDb + dynamicRangeDb)
+        {
+            image = juce::Image(juce::Image::RGB, width, height, true);
+            image.clear(image.getBounds(), juce::Colours::black);
+            repaint();
+            return;
+        }
+
         float floorDb = globalMaxDb - dynamicRangeDb;
         const juce::ColourGradient& ramp = getSpectrogramColourRamp();
 
@@ -165,7 +190,10 @@ private:
 
                 int binIndex = juce::jlimit(0, numBins - 1, (int)(logProportion * (numBins - 1)));
                 float db = dbValues[(size_t)x * (size_t)numBins + (size_t)binIndex];
-                float level = juce::jlimit(0.0f, 1.0f, (db - floorDb) / dynamicRangeDb);
+                float level = (db - floorDb) / dynamicRangeDb;
+                if (!std::isfinite(level))
+                    level = 0.0f;
+                level = juce::jlimit(0.0f, 1.0f, level);
 
                 image.setPixelAt(x, y, ramp.getColourAtPosition((double)level));
             }

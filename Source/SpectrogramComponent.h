@@ -137,6 +137,15 @@ public:
 
 	void pushNextSampleIntoFifo(float sample) noexcept
 	{
+		// Reject non-finite input at the door. A single NaN or Inf sample - from a
+		// driver glitch, a dropout, or a device restart - otherwise reaches the FFT,
+		// then the median, then noiseFloorDb, where it is PERMANENT: every later
+		// update is `noiseFloorDb += coeff * (NaN - noiseFloorDb)`, which stays NaN
+		// forever, and every pixel then renders at the top of the colour ramp. That
+		// is the "spectrogram eventually turns white and never recovers" failure.
+		if (!std::isfinite(sample))
+			sample = 0.0f;
+
 		// Track amplitude (lock-free, no allocations)
 		auto absSample = std::abs(sample);
 
@@ -227,14 +236,19 @@ public:
 	{
 		// No lock needed - only called from timer thread
 
+		// Skip the whole frame when decimating, not just the transform. Doing the
+		// FFT conditionally but rendering unconditionally meant a decimated frame
+		// was drawn straight from fftData while it still held raw TIME-DOMAIN
+		// samples, read as if they were magnitudes - and those are signed. Latent
+		// today only because setTimeStretch() forces decimationFactor to 1.
+		if (++decimationCounter < decimationFactor)
+			return;
+		decimationCounter = 0;
+
 		// Perform FFT (Hann-windowed to cut spectral leakage/smearing that a
 		// bare rectangular window produces)
-		if (++decimationCounter >= decimationFactor)
-		{
-			analysisWindow.multiplyWithWindowingTable(fftData, (size_t)fftSize);
-			forwardFFT.performFrequencyOnlyForwardTransform(fftData);
-			decimationCounter = 0;
-		}
+		analysisWindow.multiplyWithWindowingTable(fftData, (size_t)fftSize);
+		forwardFFT.performFrequencyOnlyForwardTransform(fftData);
 
 		// Get bounds
 		auto width = getWidth();
@@ -269,9 +283,13 @@ public:
 		auto* medianStart = medianScratch.data();
 		auto* medianMid = medianStart + medianScratch.size() / 2;
 		std::nth_element(medianStart, medianMid, medianStart + medianScratch.size());
-		float frameMedianDb = 20.0f * std::log10(*medianMid + 1.0e-9f);
+		float frameMedianDb = magnitudeToDb(*medianMid);
 
-		if (!noiseFloorInitialized)
+		// Re-seed rather than accumulate if the floor has somehow gone non-finite.
+		// Without this the tracker has no way back: NaN survives every subsequent
+		// update, and both branches below compare false against it, so it would
+		// stay NaN until the app restarted.
+		if (!noiseFloorInitialized || !std::isfinite(noiseFloorDb))
 		{
 			noiseFloorDb = frameMedianDb; // seed immediately - don't slowly climb from an arbitrary start
 			noiseFloorInitialized = true;
@@ -294,15 +312,24 @@ public:
 			auto invertedY = height - 1 - y;
 			auto proportion = (float)invertedY / (float)height;
 
-			// Apply logarithmic scaling
-			auto logProportion = std::exp(std::log(proportion) * 0.5f);
+			// Apply logarithmic scaling. The bottom row gives proportion == 0, and
+			// log(0) is -inf; clamped here so the maths stays in range rather than
+			// relying on -inf surviving intact through exp(). Matches the guard
+			// StaticSpectrogramView already had.
+			auto logProportion = std::exp(std::log(juce::jmax(proportion, 1.0e-6f)) * 0.5f);
 
 			// Map to frequency range
 			auto fftDataIndex = minBin + (int)(logProportion * (maxBin - minBin));
 			fftDataIndex = juce::jlimit(minBin, maxBin - 1, fftDataIndex);
 
-			float db = 20.0f * std::log10(fftData[fftDataIndex] + 1.0e-9f);
-			float level = juce::jlimit(0.0f, 1.0f, (db - floorDb) / dynamicRangeDb);
+			float db = magnitudeToDb(fftData[fftDataIndex]);
+			float level = (db - floorDb) / dynamicRangeDb;
+			// jlimit passes NaN straight through (both of its comparisons are false
+			// against NaN), and the ramp's top stop is near-white - so an unguarded
+			// NaN here paints the whole column white rather than clamping.
+			if (!std::isfinite(level))
+				level = 0.0f;
+			level = juce::jlimit(0.0f, 1.0f, level);
 			auto colour = ramp.getColourAtPosition((double)level);
 
 			// Fill columns for time stretch
@@ -369,12 +396,34 @@ public:
 private:
 	void timerCallback() override
 	{
-		bool expected = true;
-		if (nextFFTBlockReady.compare_exchange_strong(expected, false, std::memory_order_acquire))
+		// nextFFTBlockReady doubles as ownership of fftData: the audio thread may
+		// only write it while the flag is false, this thread may only read it while
+		// the flag is true. So the flag has to be cleared AFTER the frame is drawn,
+		// not before.
+		//
+		// Clearing it first (the previous behaviour) handed fftData back to the
+		// audio thread while the FFT and the render loop were still reading it. The
+		// audio thread would memcpy raw TIME-DOMAIN samples over the magnitudes
+		// mid-read, and those are signed - so std::log10 of a negative produced NaN,
+		// which then poisoned noiseFloorDb permanently and whited out the display.
+		// The window was small (~50 us of work against a ~43 ms block), which is
+		// exactly why it took hours to show up.
+		if (nextFFTBlockReady.load(std::memory_order_acquire))
 		{
 			drawNextFrameOfSpectrogram();
 			repaint();
+			nextFFTBlockReady.store(false, std::memory_order_release);
 		}
+	}
+
+	// Magnitude -> dB, total for any input. `x + 1e-9f` (the old idiom) still
+	// returns -inf for exact zero once the addition underflows, and NaN for any
+	// negative value, and both of those propagate into noiseFloorDb permanently.
+	static float magnitudeToDb(float magnitude) noexcept
+	{
+		if (!std::isfinite(magnitude) || magnitude <= minMagnitude)
+			return silenceDb;
+		return 20.0f * std::log10(magnitude);
 	}
 
 	void updateFrequencyBins()
@@ -411,6 +460,13 @@ private:
 	static constexpr float noiseFloorRiseCoeff = 0.12f;
 	static constexpr float noiseFloorFallCoeff = 0.35f;
 	static constexpr float dynamicRangeDb = 45.0f;
+	static constexpr float minMagnitude = 1.0e-9f;
+	// Floor for the dB conversion. Also bounds how far the tracker can be dragged
+	// down by a run of digitally-silent frames (a dropout, or a watchdog device
+	// restart): the fall coefficient is faster than the rise, so without a bound
+	// a silent stretch ratchets the floor down and the display washes out until
+	// it slowly climbs back.
+	static constexpr float silenceDb = -180.0f;
 	std::vector<float> medianScratch; // reused per-frame scratch buffer for the median calculation
 
 	float fifo[fftSize]{};
