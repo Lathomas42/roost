@@ -20,8 +20,11 @@
 
 #pragma once
 #include <JuceHeader.h>
+#include <map>
+#include <set>
 #include "MainComponent.h"
 #include "DetectionHistogram.h"
+#include "SongDetector.h"
 #include "StaticSpectrogramView.h"
 
 class HistoryComponent : public juce::Component,
@@ -56,12 +59,41 @@ private:
     void rebuildDailyHistogram();
     void probeDurationIfNeeded(Detection& d);
 
+    // Syllable count per clip, produced by running the real SongDetector over the
+    // file rather than reimplementing its onset logic - so the number shown here
+    // is by construction the same one the live detector counts, and the two can't
+    // drift apart. This is the number the "Bout syll." control is calibrated
+    // against, which is why it belongs in the review tab.
+    //
+    // Unlike the duration probe (a header read), this reads and analyses the
+    // whole file, so it runs on a pool and the row shows a placeholder until the
+    // result lands. Results are cached by path so the 30 s rescan - which rebuilds
+    // allDetectionsForTrack from scratch - doesn't discard the work.
+    int  syllablesFor(const juce::File& f);   // -1 while pending
+    void clearSyllableCache();                // after the SNR margin changes
+
+    juce::ThreadPool analysisPool{ 2 };
+    juce::CriticalSection cacheLock;
+    std::map<juce::String, int> syllableCache;   // full path -> syllables
+    std::set<juce::String> analysisInFlight;
+    // Bumped whenever the SNR margin changes. A job already running carries the
+    // old margin, and waiting for it would block the message thread mid-drag, so
+    // instead it is allowed to finish and its result is discarded on arrival.
+    std::atomic<int> cacheGeneration{ 0 };
+
     MainComponent& mainComponent;
     juce::AudioFormatManager formatManager; // shared, registered once - used to probe clip durations
 
     juce::Label trackLabel{ {}, "Box:" };
     juce::ComboBox trackSelector;
     juce::TextButton refreshButton{ "Refresh" };
+
+    // The syllable count depends on the SNR margin, and each box is tuned
+    // differently - counting a quiet box's clips at another box's margin would
+    // give a number that doesn't match anything. Exposed here so the review
+    // matches whatever that box is actually running.
+    juce::Label snrMarginLabel{ {}, "SNR margin:" };
+    juce::Slider snrMarginSlider;
 
     juce::ComboBox rangeSelector; // "Last 48 Hours" / "Last 30 Days"
     juce::Label summaryLabel;

@@ -26,6 +26,22 @@ HistoryComponent::HistoryComponent(MainComponent& mainComponentToWatch)
         rescanDetections();
     };
 
+    addAndMakeVisible(snrMarginLabel);
+
+    addAndMakeVisible(snrMarginSlider);
+    snrMarginSlider.setRange(SongDetector::MIN_SNR_MARGIN_DB, SongDetector::MAX_SNR_MARGIN_DB, 1.0);
+    snrMarginSlider.setValue(SongDetector::DEFAULT_SNR_MARGIN_DB, juce::dontSendNotification);
+    snrMarginSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 50, 20);
+    snrMarginSlider.setTextValueSuffix(" dB");
+    snrMarginSlider.setTooltip("Syllables are counted at this margin above each clip's own noise "
+                                "floor. Match it to the box's Live-tab setting or the counts here "
+                                "won't correspond to what the detector saw.");
+    snrMarginSlider.onValueChange = [this]()
+    {
+        clearSyllableCache();
+        detectionListBox.repaint();
+    };
+
     addAndMakeVisible(rangeSelector);
     rangeSelector.addItem("Last 48 Hours", 1);
     rangeSelector.addItem("Last 30 Days", 2);
@@ -61,6 +77,11 @@ HistoryComponent::HistoryComponent(MainComponent& mainComponentToWatch)
 HistoryComponent::~HistoryComponent()
 {
     stopTimer();
+
+    // Jobs capture `this`, so they must be finished before any member is
+    // destroyed. Done in the destructor BODY rather than left to the pool's own
+    // destructor, which would otherwise run after the members it touches.
+    analysisPool.removeAllJobs(true, 5000);
 }
 
 void HistoryComponent::paint(juce::Graphics& g)
@@ -77,6 +98,10 @@ void HistoryComponent::resized()
     trackSelector.setBounds(topRow.removeFromLeft(200));
     topRow.removeFromLeft(10);
     refreshButton.setBounds(topRow.removeFromLeft(80));
+
+    topRow.removeFromLeft(20);
+    snrMarginLabel.setBounds(topRow.removeFromLeft(80));
+    snrMarginSlider.setBounds(topRow.removeFromLeft(170));
 
     bounds.removeFromTop(8);
     auto rangeRow = bounds.removeFromTop(26);
@@ -261,6 +286,107 @@ void HistoryComponent::probeDurationIfNeeded(Detection& d)
         d.durationSeconds = 0.0;
 }
 
+// Runs the real detector over a whole file. Deliberately not a reimplementation:
+// SongDetector is fed the samples exactly as the audio thread would feed them, so
+// the count here cannot drift from the count the live gate uses.
+static int analyseSyllables(const juce::File& file, float snrMarginDb)
+{
+    juce::AudioFormatManager formatManager;
+    formatManager.registerBasicFormats();
+
+    std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(file));
+    if (reader == nullptr || reader->sampleRate <= 0.0 || reader->lengthInSamples <= 0)
+        return 0;
+
+    SongDetector detector;
+    detector.setSamplingRate(reader->sampleRate);
+    detector.setSnrMarginDb(snrMarginDb);
+
+    // Same safety cap as StaticSpectrogramView - review clips are seconds long,
+    // this only guards against something unexpectedly huge.
+    const juce::int64 total = juce::jmin(reader->lengthInSamples,
+                                          (juce::int64)(reader->sampleRate * 60.0 * 5));
+
+    const int blockSize = 4096;
+    juce::AudioBuffer<float> block(1, blockSize);
+
+    for (juce::int64 pos = 0; pos < total;)
+    {
+        const int n = (int)juce::jmin((juce::int64)blockSize, total - pos);
+        reader->read(&block, 0, n, pos, true, false);
+        detector.processBuffer(block.getReadPointer(0), n);
+        pos += n;
+    }
+
+    // maxBout, not total: this is the number Track's minBoutSyllables gate
+    // compares against, so it is the one to calibrate that control against.
+    return detector.getMaxBoutSyllables();
+}
+
+int HistoryComponent::syllablesFor(const juce::File& f)
+{
+    const juce::String key = f.getFullPathName();
+
+    {
+        const juce::ScopedLock sl(cacheLock);
+        auto it = syllableCache.find(key);
+        if (it != syllableCache.end())
+            return it->second;
+
+        if (analysisInFlight.count(key) > 0)
+            return -1;                       // already queued - draw the placeholder
+
+        analysisInFlight.insert(key);
+    }
+
+    const float snr = (float)snrMarginSlider.getValue();
+    const int generation = cacheGeneration.load(std::memory_order_acquire);
+    juce::Component::SafePointer<HistoryComponent> safeThis(this);
+
+    analysisPool.addJob([this, safeThis, f, key, snr, generation]()
+    {
+        const int count = analyseSyllables(f, snr);
+
+        {
+            const juce::ScopedLock sl(cacheLock);
+
+            // Margin changed while this was running. Both maps were already
+            // cleared by clearSyllableCache(), and any in-flight entry for this
+            // path now belongs to a newer request - so touch nothing and leave.
+            if (generation != cacheGeneration.load(std::memory_order_acquire))
+                return;
+
+            analysisInFlight.erase(key);
+            syllableCache[key] = count;
+        }
+
+        // The pool is drained in the destructor before members go away, so the
+        // capture above stays valid for the job itself - but this hop lands
+        // later, on the message thread, where the component may already be gone.
+        juce::MessageManager::callAsync([safeThis]()
+        {
+            if (auto* self = safeThis.getComponent())
+                self->detectionListBox.repaint();
+        });
+    });
+
+    return -1;
+}
+
+void HistoryComponent::clearSyllableCache()
+{
+    // Invalidate first, then drop only the jobs that haven't started. Waiting for
+    // running ones would stall the message thread for as long as a file takes to
+    // analyse, on every step of a slider drag; the generation check in the job
+    // discards their results instead.
+    cacheGeneration.fetch_add(1, std::memory_order_acq_rel);
+    analysisPool.removeAllJobs(false, 0);
+
+    const juce::ScopedLock sl(cacheLock);
+    syllableCache.clear();
+    analysisInFlight.clear();
+}
+
 int HistoryComponent::getNumRows()
 {
     return juce::jmin(allDetectionsForTrack.size(), maxListedDetections);
@@ -277,12 +403,44 @@ void HistoryComponent::paintListBoxItem(int rowNumber, juce::Graphics& g, int wi
     auto& d = allDetectionsForTrack.getReference(rowNumber);
     probeDurationIfNeeded(d); // cheap (header-only read), lazy so only visible rows are probed
 
-    juce::String durationText = juce::String(d.durationSeconds, 2) + "s";
+    const int syllables = syllablesFor(d.file); // -1 until the background pass lands
 
-    g.setColour(juce::Colours::white);
     g.setFont(13.0f);
-    g.drawText(d.timestamp.formatted("%Y-%m-%d %H:%M:%S") + "   " + durationText + "   " + d.file.getFileName(),
-               6, 0, width - 12, height, juce::Justification::centredLeft);
+
+    int x = 6;
+    g.setColour(juce::Colours::white);
+    g.drawText(d.timestamp.formatted("%Y-%m-%d %H:%M:%S"), x, 0, 150, height,
+               juce::Justification::centredLeft);
+    x += 156;
+
+    g.setColour(juce::Colours::lightgrey);
+    g.drawText(juce::String(d.durationSeconds, 2) + "s", x, 0, 52, height,
+               juce::Justification::centredRight);
+    x += 60;
+
+    // Syllable count is the number the "Bout syll." control is set against, so it
+    // gets the emphasis: brighter, and greyed while still being counted.
+    if (syllables < 0)
+    {
+        g.setColour(juce::Colours::grey);
+        g.drawText("...", x, 0, 46, height, juce::Justification::centredRight);
+    }
+    else
+    {
+        g.setColour(syllables >= 25 ? juce::Colours::limegreen
+                                     : (syllables >= 10 ? juce::Colours::white
+                                                        : juce::Colours::grey));
+        g.drawText(juce::String(syllables), x, 0, 46, height, juce::Justification::centredRight);
+    }
+    x += 52;
+
+    g.setColour(juce::Colours::grey);
+    g.drawText("syll", x, 0, 32, height, juce::Justification::centredLeft);
+    x += 38;
+
+    g.setColour(juce::Colours::lightgrey);
+    g.drawText(d.file.getFileName(), x, 0, juce::jmax(0, width - x - 6), height,
+               juce::Justification::centredLeft);
 }
 
 void HistoryComponent::listBoxItemClicked(int row, const juce::MouseEvent&)
@@ -291,7 +449,14 @@ void HistoryComponent::listBoxItemClicked(int row, const juce::MouseEvent&)
         return;
 
     auto& d = allDetectionsForTrack.getReference(row);
-    detailLabel.setText(d.file.getFileName() + "  (" + d.timestamp.formatted("%Y-%m-%d %H:%M:%S") + ")",
-                         juce::dontSendNotification);
+
+    const int syllables = syllablesFor(d.file);
+    juce::String detail = d.file.getFileName()
+                          + "  (" + d.timestamp.formatted("%Y-%m-%d %H:%M:%S") + ")";
+    if (syllables >= 0)
+        detail << "   -   " << syllables << " syllables at "
+               << juce::String(snrMarginSlider.getValue(), 0) << " dB margin";
+
+    detailLabel.setText(detail, juce::dontSendNotification);
     spectrogramView.setFile(d.file);
 }

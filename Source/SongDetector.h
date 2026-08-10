@@ -160,6 +160,18 @@ public:
     float getRiseDb() const { return currentRiseDb; }
     int   getOnsetsInWindow() const { return onsetsInWindow; }
     int   getSyllablesThisBout() const { return syllablesThisBout; }
+    // Two whole-run totals that survive bouts ending, for offline analysis of a
+    // recording (see the History tab). getSyllablesThisBout() cannot be used for
+    // that - it resets to zero the moment a bout ends.
+    //
+    //   total    every onset committed since clear(), bout or not. The
+    //            biological readout: how much the bird sang in this clip.
+    //   maxBout  the largest single bout. THIS is the number Track's
+    //            minBoutSyllables gate compares against, so it is the one to
+    //            calibrate that control against - the two are not the same, and a
+    //            clip of scattered onsets can have a high total but a low maxBout.
+    int   getTotalSyllables() const { return totalSyllables; }
+    int   getMaxBoutSyllables() const { return maxBoutSyllables; }
     float getDutyCycle() const { return currentDuty; }
     float getLastIoiMs() const { return lastIoiMs; }
 
@@ -291,6 +303,8 @@ private:
     int64_t boutStartFrame = 0;
     int boutStartDelaySamples = 0;
     int syllablesThisBout = 0;
+    int totalSyllables = 0;
+    int maxBoutSyllables = 0;
 
     // Diagnostics
     float currentFrameDb = kSilenceDb;

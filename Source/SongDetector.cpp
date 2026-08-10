@@ -280,9 +280,13 @@ void SongDetector::commitOnset(int64_t frame)
         ++onsetCount;
 
     lastOnsetFrame = frame;
+    ++totalSyllables;
 
     if (boutActive)
+    {
         ++syllablesThisBout;
+        maxBoutSyllables = juce::jmax(maxBoutSyllables, syllablesThisBout);
+    }
 }
 
 void SongDetector::evaluateWindow()
@@ -316,7 +320,11 @@ void SongDetector::evaluateWindow()
             boutActive = true;
             latchedGateDb = activeGateDb;
             boutStartFrame = oldest;
+            // The onsets that qualified the window count toward this bout, so the
+            // high-water mark has to take them into account too - a short bout
+            // that never commits another onset still reached this many.
             syllablesThisBout = inWindow;
+            maxBoutSyllables = juce::jmax(maxBoutSyllables, syllablesThisBout);
 
             // How far back the bout began. Track uses this to reach further into
             // the pre-roll ring so the first syllables aren't clipped off.
@@ -382,6 +390,8 @@ void SongDetector::clear()
     boutStartFrame = 0;
     boutStartDelaySamples = 0;
     syllablesThisBout = 0;
+    totalSyllables = 0;
+    maxBoutSyllables = 0;
 
     currentFrameDb = kSilenceDb;
     currentRiseDb = 0.0f;
