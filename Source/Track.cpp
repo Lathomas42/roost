@@ -210,10 +210,12 @@ Track::Track(Microphone& mic, int channelNum)
 	minBoutSyllablesSlider.setRange(4, 40, 1);
 	minBoutSyllablesSlider.setValue(minBoutSyllables);
 	minBoutSyllablesSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 50, 20);
-	minBoutSyllablesSlider.setTooltip("Total syllables a bout must reach before a file is saved. "
-	                                   "The strongest filter available: measured on real no-song "
-	                                   "audio, 8 removed 77% of false triggers and 10 removed 90%. "
-	                                   "Set to 4 to disable.");
+	minBoutSyllablesSlider.setTooltip("Total syllables a bout must reach before a file is saved - "
+	                                   "the strongest filter available, and worth tuning per box. "
+	                                   "To calibrate: leave it at 4 for a day, then look at what was "
+	                                   "captured overnight while the birds were asleep. Everything "
+	                                   "from then is a false positive, so set this just above the "
+	                                   "highest syllable count among those files. Set to 4 to disable.");
 	minBoutSyllablesSlider.onValueChange = [this]()
 	{
 		setMinBoutSyllablesValue((int)minBoutSyllablesSlider.getValue());
