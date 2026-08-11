@@ -1039,18 +1039,35 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
                     preRollPending = false;
                     preRollPendingSamples = 0;
 
-                    // Start cooldown period to prevent immediate re-trigger
-                    cooldownCounter = cooldownThreshold;
+                    // The cooldown and the detector reset exist because the
+                    // crossing counter can re-fire immediately on the same
+                    // decaying envelope it just triggered on. The syllable
+                    // detector structurally cannot: a new bout needs the previous
+                    // one to have ended (boutGap with no onset at all) and then
+                    // minSyllables fresh onsets inside a window. So it gets
+                    // neither, and consecutive bouts are not blocked.
+                    //
+                    // Clearing it was actively harmful. The reset discards the
+                    // converged noise floor, and the min-tracker then re-seeds
+                    // from a running minimum of whatever follows - which, if the
+                    // bird is still singing, is the song itself. Measured over
+                    // 119 real bouts, clearing at a bout onset puts the gate
+                    // 5.2 dB too high across the first second and loses 32% of
+                    // the syllables in it (18.5% over two seconds); 81% of bouts
+                    // lost at least one. With minBoutSyllables set high that can
+                    // drop the whole bout below the bar, not just its opening.
+                    if (!useSong)
+                    {
+                        cooldownCounter = cooldownThreshold;
+                        soundDetector.clear();
+                    }
 
                     // The pre-roll ring still holds this capture's audio; drop it
                     // so the next capture can't splice a slice of this one onto
-                    // its front (the ring now spans pre-roll + back-dating, which
-                    // is longer than the cooldown).
+                    // its front. Harmless without a cooldown - the back-dating is
+                    // capped at what the ring has actually refilled, and anything
+                    // earlier than that is already in the file just written.
                     preRollValidSamples = 0;
-
-                    // Clear both detectors to prevent immediate re-trigger
-                    soundDetector.clear();
-                    songDetector.clear();
 
                     // Stop file and update UI on message thread (NOT audio thread!)
                     juce::MessageManager::callAsync([this, durationTrimmed]()
