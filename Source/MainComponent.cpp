@@ -1,13 +1,14 @@
 #include "MainComponent.h"
 
 //==============================================================================
-MainComponent::MainComponent()
+MainComponent::MainComponent(const juce::File& initialConfig)
 {
 	// Get settings file location
 	auto appDataDir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
 		.getChildFile("Roost");
 
-	settingsFile = appDataDir.getChildFile("settings.xml");
+	defaultSettingsFile = appDataDir.getChildFile("settings.xml");
+	settingsFile = initialConfig.existsAsFile() ? initialConfig : defaultSettingsFile;
 
 	// Set up a persistent log file so unattended runs leave a record even in
 	// release builds (where DBG output is compiled out).
@@ -51,6 +52,20 @@ MainComponent::MainComponent()
 	addAndMakeVisible(stopAllButton);
 	stopAllButton.onClick = [this]() { stopAll(); };
 
+	addAndMakeVisible(saveConfigButton);
+	saveConfigButton.setTooltip("Save this window's audio device, recording folder and tracks to a config "
+	                            "file. From then on changes are saved there instead of to the default settings.");
+	saveConfigButton.onClick = [this]() { showSaveConfigDialog(); };
+
+	addAndMakeVisible(loadConfigButton);
+	loadConfigButton.setTooltip("Replace this window's audio device, recording folder and tracks with a saved config. "
+	                            "Tip: a shortcut to Roost.exe with the config's path after it opens straight into it.");
+	loadConfigButton.onClick = [this]() { showLoadConfigDialog(); };
+
+	addAndMakeVisible(configLabel);
+	configLabel.setJustificationType(juce::Justification::centredRight);
+	configLabel.setColour(juce::Label::textColourId, juce::Colours::grey);
+
 	addAndMakeVisible(recordingFolderLabel);
 	recordingFolderLabel.setJustificationType(juce::Justification::centredLeft);
 
@@ -74,6 +89,7 @@ MainComponent::MainComponent()
 
 	// Load saved settings
 	loadSettings();
+	updateConfigLabel();
 
 	// Start audio health / disk monitoring (check every 1 second)
 	startTimer(1000);
@@ -100,13 +116,7 @@ void MainComponent::addTrack()
 
 	// Seed from the shared detector-defaults template so new boxes start
 	// already-tuned instead of at hardcoded factory defaults.
-	track->setThresholdValue(detectorDefaults.threshold);
-	track->setPreRollValue(detectorDefaults.preRoll);
-	track->setDetectionWindowValue(detectorDefaults.detectionWindow);
-	track->setCrossingsThresholdValue(detectorDefaults.crossingsThreshold);
-	track->setConfirmValue(detectorDefaults.confirmDuration);
-	track->setSilenceValue(detectorDefaults.silenceDuration);
-	track->setAdaptiveEnabledValue(detectorDefaults.adaptive);
+	track->setDetectorSettings(detectorDefaults);
 
 	track->setSize(760, track->getPreferredHeight());
 	track->setRecordingFolder(recordingFolder);
@@ -179,20 +189,10 @@ void MainComponent::showDetectorDefaults()
 	{
 		detectorDefaults = v;
 
-		// Push into every existing track. Use the "live" setters for pre-roll
-		// and confirm duration specifically - those two need to lock and resize
-		// buffers sized for the current sample rate, which only the live
-		// setters (not the XML-load-time "Value" setters) do.
+		// Push into every existing track (setDetectorSettings locks and resizes
+		// whatever the new values need).
 		for (auto* track : tracks)
-		{
-			track->setThresholdValue(v.threshold);
-			track->setPreRollDuration(v.preRoll);
-			track->setDetectionWindowValue(v.detectionWindow);
-			track->setCrossingsThresholdValue(v.crossingsThreshold);
-			track->setConfirmDuration(v.confirmDuration);
-			track->setSilenceValue(v.silenceDuration);
-			track->setAdaptiveEnabledValue(v.adaptive);
-		}
+			track->setDetectorSettings(v);
 
 		saveSettings();
 	};
@@ -228,8 +228,11 @@ void MainComponent::resized()
 	disarmAllButton.setBounds(topBar.removeFromLeft(90).reduced(3));
 	stopAllButton.setBounds(topBar.removeFromLeft(80).reduced(3));
 
-	// Second row: folder + audio status
-	auto infoBar = bounds.removeFromTop(24);
+	// Second row: folder + audio status, config controls on the right
+	auto infoBar = bounds.removeFromTop(28);
+	loadConfigButton.setBounds(infoBar.removeFromRight(110).reduced(3, 2));
+	saveConfigButton.setBounds(infoBar.removeFromRight(130).reduced(3, 2));
+	configLabel.setBounds(infoBar.removeFromRight(160).reduced(3, 0));
 	recordingFolderLabel.setBounds(infoBar.removeFromLeft(infoBar.getWidth() / 2).reduced(3, 0));
 	audioStatusLabel.setBounds(infoBar.reduced(3, 0));
 
@@ -295,13 +298,7 @@ void MainComponent::saveSettings()
 
 	// Save the shared detector-defaults template (used to seed newly added tracks)
 	auto* defaultsElement = xml->createNewChildElement("DetectorDefaults");
-	defaultsElement->setAttribute("threshold", detectorDefaults.threshold);
-	defaultsElement->setAttribute("preRoll", detectorDefaults.preRoll);
-	defaultsElement->setAttribute("detectionWindow", detectorDefaults.detectionWindow);
-	defaultsElement->setAttribute("crossingsThreshold", detectorDefaults.crossingsThreshold);
-	defaultsElement->setAttribute("confirmDuration", detectorDefaults.confirmDuration);
-	defaultsElement->setAttribute("silenceDuration", detectorDefaults.silenceDuration);
-	defaultsElement->setAttribute("adaptive", detectorDefaults.adaptive);
+	detectorDefaults.writeTo(*defaultsElement);
 
 	// Save tracks
 	auto* tracksElement = xml->createNewChildElement("Tracks");
@@ -314,20 +311,9 @@ void MainComponent::saveSettings()
 
 		trackElement->setAttribute("name", track->getTrackName());
 		trackElement->setAttribute("channelNumber", track->getChannelNumber());
-		trackElement->setAttribute("threshold", track->getThreshold());
-		trackElement->setAttribute("preRoll", track->getPreRollDuration());
 		trackElement->setAttribute("spectrogramSpeed", track->getSpectrogramSpeed());
-		trackElement->setAttribute("detectionWindow", track->getDetectionWindow());
-		trackElement->setAttribute("crossingsThreshold", track->getCrossingsThreshold());
-		trackElement->setAttribute("silenceDuration", track->getSilenceDuration());
-		trackElement->setAttribute("confirmDuration", track->getConfirmDuration());
-		trackElement->setAttribute("adaptive", track->getAdaptiveEnabled());
 		trackElement->setAttribute("settingsExpanded", track->getSettingsExpanded());
-		trackElement->setAttribute("useSongDetector", track->getUseSongDetector());
-		trackElement->setAttribute("snrMargin", track->getSnrMargin());
-		trackElement->setAttribute("minSyllables", track->getMinSyllables());
-		trackElement->setAttribute("boutGap", track->getBoutGap());
-		trackElement->setAttribute("minBoutSyllables", track->getMinBoutSyllables());
+		track->getDetectorSettings().writeTo(*trackElement);
 	}
 
 	// Create directory if needed
@@ -336,6 +322,94 @@ void MainComponent::saveSettings()
 	// Save to file
 	if (!xml->writeTo(settingsFile))
 		juce::Logger::writeToLog("Failed to save settings to " + settingsFile.getFullPathName());
+}
+
+void MainComponent::updateConfigLabel()
+{
+	const auto name = getConfigName();
+	configLabel.setText(name.isEmpty() ? "Config: default" : "Config: " + name, juce::dontSendNotification);
+	configLabel.setTooltip(settingsFile.getFullPathName());
+
+	if (onConfigChanged)
+		onConfigChanged();
+}
+
+void MainComponent::showSaveConfigDialog()
+{
+	const auto start = settingsFile != defaultSettingsFile
+		? settingsFile
+		: (recordingFolder.isDirectory() ? recordingFolder : juce::File::getSpecialLocation(juce::File::userDocumentsDirectory))
+			  .getChildFile("Roost" + juce::String(configExtension));
+
+	auto chooser = std::make_shared<juce::FileChooser>("Save Roost config", start, juce::String("*") + configExtension);
+	auto flags = juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles
+	             | juce::FileBrowserComponent::warnAboutOverwriting;
+
+	chooser->launchAsync(flags, [this, chooser](const juce::FileChooser& fc)
+	{
+		auto result = fc.getResult();
+		if (result == juce::File{})
+			return;
+
+		if (!result.hasFileExtension(configExtension))
+			result = result.withFileExtension(configExtension);
+
+		settingsFile = result;
+		saveSettings();
+		updateConfigLabel();
+		juce::Logger::writeToLog("Config saved to " + settingsFile.getFullPathName());
+	});
+}
+
+void MainComponent::showLoadConfigDialog()
+{
+	const auto start = settingsFile != defaultSettingsFile ? settingsFile.getParentDirectory()
+		: (recordingFolder.isDirectory() ? recordingFolder : juce::File::getSpecialLocation(juce::File::userDocumentsDirectory));
+
+	auto chooser = std::make_shared<juce::FileChooser>("Load Roost config", start, juce::String("*") + configExtension);
+	auto flags = juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles;
+
+	chooser->launchAsync(flags, [this, chooser](const juce::FileChooser& fc)
+	{
+		auto result = fc.getResult();
+		if (result.existsAsFile())
+			loadConfig(result);
+	});
+}
+
+void MainComponent::loadConfig(const juce::File& file)
+{
+	if (!file.existsAsFile() || juce::XmlDocument::parse(file) == nullptr)
+	{
+		juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "Load config",
+		                                       "Could not read " + file.getFullPathName());
+		return;
+	}
+
+	// Keep what the current config had, then tear it all down: stopping each
+	// track first so captures in progress are finished (kept or discarded)
+	// rather than cut off by the track being deleted.
+	saveSettings();
+	for (auto* track : tracks)
+		track->stopEverything();
+	tracks.clear();
+
+	deviceManager.closeAudioDevice();
+	detectorDefaults = {};
+	recordingFolder = juce::File();
+	recordingFolderLabel.setText("No folder set", juce::dontSendNotification);
+	lowDiskWarned = false;
+
+	settingsFile = file;
+	loadSettings();
+
+	// A config saved without a device still needs one open.
+	if (deviceManager.getCurrentAudioDevice() == nullptr)
+		deviceManager.initialise(64, 0, nullptr, true);
+
+	resized();
+	updateConfigLabel();
+	juce::Logger::writeToLog("Config loaded from " + settingsFile.getFullPathName());
 }
 
 void MainComponent::loadSettings()
@@ -364,15 +438,7 @@ void MainComponent::loadSettings()
 
 	// Load the shared detector-defaults template
 	if (auto* defaultsElement = xml->getChildByName("DetectorDefaults"))
-	{
-		detectorDefaults.threshold = (float)defaultsElement->getDoubleAttribute("threshold", 0.1);
-		detectorDefaults.preRoll = (float)defaultsElement->getDoubleAttribute("preRoll", 0.5);
-		detectorDefaults.detectionWindow = (float)defaultsElement->getDoubleAttribute("detectionWindow", SoundDetector::DEFAULT_DETECTION_WINDOW);
-		detectorDefaults.crossingsThreshold = defaultsElement->getIntAttribute("crossingsThreshold", SoundDetector::DEFAULT_CROSSINGS_THRESHOLD);
-		detectorDefaults.confirmDuration = (float)defaultsElement->getDoubleAttribute("confirmDuration", 0.25);
-		detectorDefaults.silenceDuration = (float)defaultsElement->getDoubleAttribute("silenceDuration", 0.3);
-		detectorDefaults.adaptive = defaultsElement->getBoolAttribute("adaptive", true);
-	}
+		detectorDefaults = DetectorDefaultsPanel::Values::readFrom(*defaultsElement);
 
 	// Load recording folder
 	auto folderPath = xml->getStringAttribute("recordingFolder");
@@ -397,21 +463,8 @@ void MainComponent::loadSettings()
 
 			// Restore settings
 			track->setTrackName(trackElement->getStringAttribute("name", "Track " + juce::String(tracks.size() + 1)));
-			track->setThresholdValue((float)trackElement->getDoubleAttribute("threshold", 0.1));
-			track->setPreRollValue((float)trackElement->getDoubleAttribute("preRoll", 0.5));
 			track->setSpectrogramSpeed(trackElement->getIntAttribute("spectrogramSpeed", 2));
-			track->setDetectionWindowValue((float)trackElement->getDoubleAttribute("detectionWindow", SoundDetector::DEFAULT_DETECTION_WINDOW));
-			track->setCrossingsThresholdValue(trackElement->getIntAttribute("crossingsThreshold", SoundDetector::DEFAULT_CROSSINGS_THRESHOLD));
-			track->setSilenceValue((float)trackElement->getDoubleAttribute("silenceDuration", 0.3));
-			track->setConfirmValue((float)trackElement->getDoubleAttribute("confirmDuration", 0.25));
-			track->setAdaptiveEnabledValue(trackElement->getBoolAttribute("adaptive", true));
-			track->setSnrMarginValue((float)trackElement->getDoubleAttribute("snrMargin", SongDetector::DEFAULT_SNR_MARGIN_DB));
-			track->setMinSyllablesValue(trackElement->getIntAttribute("minSyllables", SongDetector::DEFAULT_MIN_SYLLABLES));
-			track->setBoutGapValue((float)trackElement->getDoubleAttribute("boutGap", SongDetector::DEFAULT_BOUT_GAP));
-			track->setMinBoutSyllablesValue(trackElement->getIntAttribute("minBoutSyllables", 10));
-			// Default false: an existing rig keeps the detector it was running
-			// until the A/B is deliberately switched over.
-			track->setUseSongDetectorValue(trackElement->getBoolAttribute("useSongDetector", false));
+			track->setDetectorSettings(DetectorDefaultsPanel::Values::readFrom(*trackElement));
 			track->setSettingsExpanded(trackElement->getBoolAttribute("settingsExpanded", false));
 			track->setRecordingFolder(recordingFolder);
 			track->setSize(760, track->getPreferredHeight());

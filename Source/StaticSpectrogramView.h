@@ -113,10 +113,11 @@ private:
         return {};
     }
 
-    // Band energy against the gate the SNR margin implies, on a dB axis. This is
-    // the view that makes the margin a decision you can see rather than a number
-    // you guess: the gate is drawn through the song, so which syllables clear it
-    // (and which are about to stop clearing it) is directly readable.
+    // The song fraction against the mode's threshold, on a 0-1 axis, with the
+    // song-like columns it is built from ticked along the spectrogram's foot.
+    // This makes the detector's decision readable against the sound itself:
+    // ticks under the harmonic stacks and none under the clicks is the spectral
+    // test working; the fraction crossing the line is the persistence test.
     void drawDetectorPanel(juce::Graphics& g)
     {
         auto area = getTracePanelArea();
@@ -124,7 +125,7 @@ private:
             return;
 
         const auto& a = *analysis;
-        const int n = (int)a.frameDb.size();
+        const int n = (int)a.fraction.size();
 
         g.setColour(juce::Colour::fromRGB(14, 16, 22));
         g.fillRect(area);
@@ -132,21 +133,9 @@ private:
         g.drawLine((float)area.getX(), (float)area.getY(),
                    (float)area.getRight(), (float)area.getY(), 1.0f);
 
-        // Range from the tracked floor up to the loudest frame, with headroom, so
-        // the gate always sits somewhere readable regardless of recording level.
-        float lo = *std::min_element(a.noiseFloorDb.begin(), a.noiseFloorDb.end());
-        float hi = *std::max_element(a.frameDb.begin(), a.frameDb.end());
-        if (!std::isfinite(lo) || !std::isfinite(hi) || hi - lo < 6.0f)
+        auto yFor = [&](float v)
         {
-            lo = (std::isfinite(lo) ? lo : -90.0f);
-            hi = lo + 30.0f;
-        }
-        lo -= 4.0f; hi += 4.0f;
-
-        auto yFor = [&](float db)
-        {
-            const float t = juce::jlimit(0.0f, 1.0f, (db - lo) / (hi - lo));
-            return (float)area.getBottom() - t * (float)area.getHeight();
+            return (float)area.getBottom() - juce::jlimit(0.0f, 1.0f, v) * (float)(area.getHeight() - 4);
         };
         auto xFor = [&](int frame)
         {
@@ -154,61 +143,54 @@ private:
                                           * (float)area.getWidth();
         };
 
-        // Bout shading, on both panels - shows what would actually be recorded.
+        // Song shading, on both panels - where the detector called song.
         auto spec = getSpectrogramArea();
         g.setColour(juce::Colours::limegreen.withAlpha(0.13f));
         for (int i = 0; i < n;)
         {
-            if (a.inBout[(size_t)i] == 0) { ++i; continue; }
+            if (a.inSong[(size_t)i] == 0) { ++i; continue; }
             int j = i;
-            while (j < n && a.inBout[(size_t)j] != 0) ++j;
+            while (j < n && a.inSong[(size_t)j] != 0) ++j;
             const float x0 = xFor(i), x1 = xFor(j - 1);
             g.fillRect(x0, (float)area.getY(), juce::jmax(1.0f, x1 - x0), (float)area.getHeight());
             g.fillRect(x0, (float)spec.getY(), juce::jmax(1.0f, x1 - x0), (float)spec.getHeight());
             i = j;
         }
 
-        auto stroke = [&](const std::vector<float>& v, juce::Colour c, float thickness)
-        {
-            juce::Path p;
-            for (int i = 0; i < n; ++i)
-            {
-                const float x = xFor(i), y = yFor(v[(size_t)i]);
-                if (i == 0) p.startNewSubPath(x, y); else p.lineTo(x, y);
-            }
-            g.setColour(c);
-            g.strokePath(p, juce::PathStrokeType(thickness));
-        };
-
-        stroke(a.frameDb, juce::Colour::fromRGB(77, 208, 225), 1.0f);            // energy
-        stroke(a.noiseFloorDb, juce::Colours::grey.withAlpha(0.7f), 0.9f);       // tracked floor
-        stroke(a.gateDb, juce::Colour::fromRGB(255, 183, 77), 1.6f);            // the gate
-
-        // Syllable onsets, ticked on both panels so they can be matched against
-        // the harmonic stacks above.
+        // Song-like columns, ticked under the spectrogram so they line up with
+        // the sounds that passed.
         g.setColour(juce::Colour::fromRGB(105, 240, 174).withAlpha(0.85f));
-        for (int f : a.onsetFrames)
+        for (int i = 0; i < n; ++i)
+            if (a.songLike[(size_t)i] != 0)
+            {
+                const float x = xFor(i);
+                g.drawLine(x, (float)spec.getBottom() - 6.0f, x, (float)spec.getBottom(), 1.0f);
+            }
+
+        // The threshold the fraction has to clear.
+        const float thrY = yFor(a.songFraction);
+        g.setColour(juce::Colour::fromRGB(255, 183, 77));
+        g.drawLine((float)area.getX(), thrY, (float)area.getRight(), thrY, 1.4f);
+
+        juce::Path p;
+        for (int i = 0; i < n; ++i)
         {
-            const float x = xFor(f);
-            g.drawLine(x, (float)area.getY(), x, (float)area.getBottom(), 1.0f);
-            g.drawLine(x, (float)spec.getBottom() - 8.0f, x, (float)spec.getBottom(), 1.4f);
+            const float x = xFor(i), y = yFor(a.fraction[(size_t)i]);
+            if (i == 0) p.startNewSubPath(x, y); else p.lineTo(x, y);
         }
+        g.setColour(juce::Colour::fromRGB(77, 208, 225));
+        g.strokePath(p, juce::PathStrokeType(1.4f));
 
         g.setFont(10.0f);
         g.setColour(juce::Colour::fromRGB(255, 183, 77));
-        g.drawText("gate = floor + " + juce::String(a.snrMarginDb, 0) + " dB",
-                   area.getX() + 4, area.getY() + 2, 170, 12, juce::Justification::left);
+        g.drawText("song fraction > " + juce::String(a.songFraction, 2)
+                       + (a.settings.captureMode == CaptureMode::Song ? "  (Song)" : "  (Song + calls)"),
+                   area.getX() + 4, area.getY() + 2, 220, 12, juce::Justification::left);
 
-        g.setColour(juce::Colour::fromRGB(105, 240, 174));
-        g.drawText(juce::String(a.maxBoutSyllables) + " syll in longest bout  ("
-                   + juce::String(a.totalSyllables) + " total)",
-                   area.getRight() - 210, area.getY() + 2, 206, 12, juce::Justification::right);
-
-        g.setColour(juce::Colours::grey);
-        g.drawText(juce::String(hi, 0) + " dB", area.getX() + 4, area.getY() + 14, 60, 12,
-                   juce::Justification::left);
-        g.drawText(juce::String(lo, 0) + " dB", area.getX() + 4, area.getBottom() - 14, 60, 12,
-                   juce::Justification::left);
+        g.setColour(a.wouldKeep() ? juce::Colour::fromRGB(105, 240, 174) : juce::Colours::grey);
+        g.drawText(juce::String(a.songSeconds, 2) + " s song  (min " + juce::String(a.settings.minSongSeconds, 2)
+                       + " s) - " + (a.wouldKeep() ? "would keep" : "would discard"),
+                   area.getRight() - 260, area.getY() + 2, 256, 12, juce::Justification::right);
     }
 
     static constexpr float minMagnitude = 1.0e-9f;

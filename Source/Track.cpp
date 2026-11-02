@@ -54,173 +54,84 @@ Track::Track(Microphone& mic, int channelNum)
 	removeButton.setTooltip("Remove this track");
 	removeButton.onClick = [this]() { if (onRemoveRequested) onRemoveRequested(); };
 
-	addAndMakeVisible(thresholdLabel);
+	// Every control funnels through applyDetectorSettings(), which takes
+	// recordingLock - the audio thread reads the detector mid-block.
+	auto onSettingChanged = [this]() { applyDetectorSettings(); };
 
-	addAndMakeVisible(thresholdSlider);
-	thresholdSlider.setRange(0.0, 1.0, 0.01);
-	thresholdSlider.setValue(0.1);
-	thresholdSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 50, 20);
-	// The slider handlers go through the set*Value() setters rather than poking
-	// soundDetector directly: those take recordingLock, which the audio thread's
-	// reads of the detector (and setDetectionWindow's ring-buffer realloc) require.
-	thresholdSlider.onValueChange = [this]()
+	addAndMakeVisible(captureModeLabel);
+
+	addAndMakeVisible(captureModeSelector);
+	captureModeSelector.addItem("Song", (int)CaptureMode::Song);
+	captureModeSelector.addItem("Song + calls", (int)CaptureMode::SongAndCalls);
+	captureModeSelector.setSelectedId((int)CaptureMode::Song, juce::dontSendNotification);
+	captureModeSelector.setTooltip("Song: only singing is saved; calls and cage noise are not.\n"
+	                               "Song + calls: any vocalisation is saved (e.g. for female boxes); "
+	                               "cage noise still is not.");
+	captureModeSelector.onChange = [this]()
 	{
-		setThresholdValue((float)thresholdSlider.getValue());
-		updateSettingsSummary();
+		// Each mode has its own sensible minimum - one call is ~0.4 s of
+		// detected song, a song bout 1.5 s and up.
+		minSongSlider.setValue(SongDetector::defaultMinSongSecondsFor(getCaptureMode()), juce::dontSendNotification);
+		applyDetectorSettings();
 	};
 
-	addAndMakeVisible(preRollLabel);
+	addAndMakeVisible(ratioLabel);
 
-	addAndMakeVisible(preRollSlider);
-	preRollSlider.setRange(0.1, 2.0, 0.1);
-	preRollSlider.setValue(0.5);
-	preRollSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 50, 20);
-	preRollSlider.setTextValueSuffix(" s");
-	preRollSlider.onValueChange = [this]()
-	{
-		setPreRollDuration((float)preRollSlider.getValue());
-		updateSettingsSummary();
-	};
-
-	addAndMakeVisible(detectionWindowLabel);
-
-	addAndMakeVisible(detectionWindowSlider);
-	detectionWindowSlider.setRange(0.05, 0.5, 0.01);
-	detectionWindowSlider.setValue(SoundDetector::DEFAULT_DETECTION_WINDOW);
-	detectionWindowSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 50, 20);
-	detectionWindowSlider.setTextValueSuffix(" s");
-	detectionWindowSlider.onValueChange = [this]()
-	{
-		setDetectionWindowValue((float)detectionWindowSlider.getValue());
-		updateSettingsSummary();
-	};
-
-	addAndMakeVisible(crossingsLabel);
-
-	addAndMakeVisible(crossingsSlider);
-	crossingsSlider.setRange(1, 10, 1);  // Envelope has much fewer crossings than raw audio!
-	crossingsSlider.setValue(SoundDetector::DEFAULT_CROSSINGS_THRESHOLD);
-	crossingsSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 50, 20);
-	crossingsSlider.onValueChange = [this]()
-	{
-		setCrossingsThresholdValue((int)crossingsSlider.getValue());
-		updateSettingsSummary();
-	};
-
-	addAndMakeVisible(confirmLabel);
-
-	addAndMakeVisible(confirmSlider);
-	confirmSlider.setRange(0.0, 1.0, 0.05);
-	confirmSlider.setValue(confirmDuration);
-	confirmSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 50, 20);
-	confirmSlider.setTextValueSuffix(" s");
-	confirmSlider.setTooltip("How long the detector must keep firing before a file is actually "
-	                          "started (0 = commit on first detection, the old behaviour)");
-	confirmSlider.onValueChange = [this]()
-	{
-		setConfirmDuration((float)confirmSlider.getValue());
-		updateSettingsSummary();
-	};
-
-	addAndMakeVisible(silenceLabel);
-
-	addAndMakeVisible(silenceSlider);
-	silenceSlider.setRange(0.1, 3.0, 0.1);
-	silenceSlider.setValue(silenceDuration);
-	silenceSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 50, 20);
-	silenceSlider.setTextValueSuffix(" s");
-	silenceSlider.onValueChange = [this]()
-	{
-		silenceDuration = (float)silenceSlider.getValue();
-		updateSilenceThreshold();
-		updateSettingsSummary();
-	};
-
-	addAndMakeVisible(adaptiveButton);
-	adaptiveButton.setToggleState(true, juce::dontSendNotification);
-	adaptiveButton.setTooltip("Trigger relative to the running background noise floor");
-	adaptiveButton.onClick = [this]()
-	{
-		setAdaptiveEnabledValue(adaptiveButton.getToggleState());
-		updateSettingsSummary();
-	};
-
-	addAndMakeVisible(detectorLabel);
-
-	addAndMakeVisible(detectorSelector);
-	detectorSelector.addItem("Crossings (old)", 1);
-	detectorSelector.addItem("Syllables (new)", 2);
-	detectorSelector.setSelectedId(1, juce::dontSendNotification);
-	detectorSelector.setTooltip("Which detector is allowed to start a recording. Both always run, "
-	                            "so the capture counts stay comparable either way.");
-	detectorSelector.onChange = [this]()
-	{
-		useSongDetector.store(detectorSelector.getSelectedId() == 2, std::memory_order_relaxed);
-		updateSettingsSummary();
-	};
+	addAndMakeVisible(ratioSlider);
+	ratioSlider.setRange(SongDetector::MIN_RATIO_THRESHOLD, SongDetector::MAX_RATIO_THRESHOLD, 0.1);
+	ratioSlider.setSkewFactorFromMidPoint(2.0);
+	ratioSlider.setValue(SongDetector::DEFAULT_RATIO_THRESHOLD, juce::dontSendNotification);
+	ratioSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 50, 20);
+	ratioSlider.setTooltip("How much more energy per Hz a sound must have at 1.5-8 kHz than below 500 Hz "
+	                       "to count as bird. Raise it if hops, flaps or hum get saved; lower it if "
+	                       "noisy song syllables are missed.");
+	ratioSlider.onValueChange = onSettingChanged;
 
 	addAndMakeVisible(snrMarginLabel);
 
 	addAndMakeVisible(snrMarginSlider);
 	snrMarginSlider.setRange(SongDetector::MIN_SNR_MARGIN_DB, SongDetector::MAX_SNR_MARGIN_DB, 1.0);
-	snrMarginSlider.setValue(SongDetector::DEFAULT_SNR_MARGIN_DB);
+	snrMarginSlider.setValue(SongDetector::DEFAULT_SNR_MARGIN_DB, juce::dontSendNotification);
 	snrMarginSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 50, 20);
 	snrMarginSlider.setTextValueSuffix(" dB");
-	snrMarginSlider.setTooltip("How far above this box's background noise floor counts as sound. "
+	snrMarginSlider.setTooltip("How far above this box's background hiss the 1.5-8 kHz band must be. "
+	                            "Keeps a quiet box's own noise from looking bird-like. "
 	                            "Broad plateau - 6 to 15 dB all work.");
-	snrMarginSlider.onValueChange = [this]()
-	{
-		setSnrMarginValue((float)snrMarginSlider.getValue());
-		updateSettingsSummary();
-	};
+	snrMarginSlider.onValueChange = onSettingChanged;
 
-	addAndMakeVisible(minSyllablesLabel);
+	addAndMakeVisible(minSongLabel);
 
-	addAndMakeVisible(minSyllablesSlider);
-	minSyllablesSlider.setRange(2, 12, 1);
-	minSyllablesSlider.setValue(SongDetector::DEFAULT_MIN_SYLLABLES);
-	minSyllablesSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 50, 20);
-	minSyllablesSlider.setTooltip("Syllables needed within one second to count as song. "
-	                               "This is the selectivity control - raise it to reject more.");
-	minSyllablesSlider.onValueChange = [this]()
-	{
-		setMinSyllablesValue((int)minSyllablesSlider.getValue());
-		updateSettingsSummary();
-	};
+	addAndMakeVisible(minSongSlider);
+	minSongSlider.setRange(0.0, 5.0, 0.05);
+	minSongSlider.setValue(SongDetector::SONG_MODE_MIN_SONG_SECONDS, juce::dontSendNotification);
+	minSongSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 50, 20);
+	minSongSlider.setTextValueSuffix(" s");
+	minSongSlider.setTooltip("Seconds of detected song a capture needs to be kept. Shorter ones are "
+	                         "deleted when they end (counted as Discarded).");
+	minSongSlider.onValueChange = onSettingChanged;
 
-	addAndMakeVisible(boutGapLabel);
+	addAndMakeVisible(preRollLabel);
 
-	addAndMakeVisible(boutGapSlider);
-	boutGapSlider.setRange(0.1, 3.0, 0.1);
-	boutGapSlider.setValue(SongDetector::DEFAULT_BOUT_GAP);
-	boutGapSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 50, 20);
-	boutGapSlider.setTextValueSuffix(" s");
-	boutGapSlider.setTooltip("A bout ends after this long with no new syllable. Ends on onset "
-	                          "silence rather than envelope silence, so inter-motif gaps don't "
-	                          "split one bout across several files.");
-	boutGapSlider.onValueChange = [this]()
-	{
-		setBoutGapValue((float)boutGapSlider.getValue());
-		updateSettingsSummary();
-	};
+	addAndMakeVisible(preRollSlider);
+	preRollSlider.setRange(0.1, DetectorSettings::MAX_PRE_ROLL, 0.1);
+	preRollSlider.setValue(DetectorSettings::DEFAULT_PRE_ROLL, juce::dontSendNotification);
+	preRollSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 50, 20);
+	preRollSlider.setTextValueSuffix(" s");
+	preRollSlider.setTooltip("Audio kept from before the song was first detected. Intro notes come up to "
+	                         "a second before the first motif and don't trigger the detector themselves, "
+	                         "so keep this above ~1 s to include them.");
+	preRollSlider.onValueChange = onSettingChanged;
 
-	addAndMakeVisible(minBoutSyllablesLabel);
+	addAndMakeVisible(postRollLabel);
 
-	addAndMakeVisible(minBoutSyllablesSlider);
-	minBoutSyllablesSlider.setRange(4, 40, 1);
-	minBoutSyllablesSlider.setValue(minBoutSyllables);
-	minBoutSyllablesSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 50, 20);
-	minBoutSyllablesSlider.setTooltip("Total syllables a bout must reach before a file is saved - "
-	                                   "the strongest filter available, and worth tuning per box. "
-	                                   "To calibrate: leave it at 4 for a day, then look at what was "
-	                                   "captured overnight while the birds were asleep. Everything "
-	                                   "from then is a false positive, so set this just above the "
-	                                   "highest syllable count among those files. Set to 4 to disable.");
-	minBoutSyllablesSlider.onValueChange = [this]()
-	{
-		setMinBoutSyllablesValue((int)minBoutSyllablesSlider.getValue());
-		updateSettingsSummary();
-	};
+	addAndMakeVisible(postRollSlider);
+	postRollSlider.setRange(0.2, 5.0, 0.1);
+	postRollSlider.setValue(2.0, juce::dontSendNotification);
+	postRollSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 50, 20);
+	postRollSlider.setTextValueSuffix(" s");
+	postRollSlider.setTooltip("A file ends after this long without song. Song resuming within it "
+	                          "extends the same file, so a bout with pauses lands in one file.");
+	postRollSlider.onValueChange = onSettingChanged;
 
 	addAndMakeVisible(settingsToggleButton);
 	settingsToggleButton.setTooltip("Show/hide the detector tuning sliders for this track");
@@ -299,49 +210,26 @@ void Track::resized()
 
 	if (settingsExpanded)
 	{
-		auto thresholdRow = bounds.removeFromTop(25);
-		thresholdLabel.setBounds(thresholdRow.removeFromLeft(70));
-		thresholdSlider.setBounds(thresholdRow.removeFromLeft(130));
-		thresholdRow.removeFromLeft(10);
-		preRollLabel.setBounds(thresholdRow.removeFromLeft(60));
-		preRollSlider.setBounds(thresholdRow);
-
-		bounds.removeFromTop(5);
 		auto detectorRow = bounds.removeFromTop(25);
-		detectionWindowLabel.setBounds(detectorRow.removeFromLeft(80));
-		detectionWindowSlider.setBounds(detectorRow.removeFromLeft(120));
+		captureModeLabel.setBounds(detectorRow.removeFromLeft(60));
+		captureModeSelector.setBounds(detectorRow.removeFromLeft(120));
 		detectorRow.removeFromLeft(10);
-		crossingsLabel.setBounds(detectorRow.removeFromLeft(70));
-		crossingsSlider.setBounds(detectorRow.removeFromLeft(100));
+		ratioLabel.setBounds(detectorRow.removeFromLeft(70));
+		ratioSlider.setBounds(detectorRow.removeFromLeft(150));
 		detectorRow.removeFromLeft(10);
-		confirmLabel.setBounds(detectorRow.removeFromLeft(70));
-		confirmSlider.setBounds(detectorRow);
+		snrMarginLabel.setBounds(detectorRow.removeFromLeft(85));
+		snrMarginSlider.setBounds(detectorRow.removeFromLeft(150));
 
 		bounds.removeFromTop(5);
-		auto silenceRow = bounds.removeFromTop(25);
-		silenceLabel.setBounds(silenceRow.removeFromLeft(70));
-		silenceSlider.setBounds(silenceRow.removeFromLeft(130));
-		silenceRow.removeFromLeft(10);
-		adaptiveButton.setBounds(silenceRow.removeFromLeft(130));
-
-		bounds.removeFromTop(5);
-		auto songRow = bounds.removeFromTop(25);
-		detectorLabel.setBounds(songRow.removeFromLeft(65));
-		detectorSelector.setBounds(songRow.removeFromLeft(140));
-		songRow.removeFromLeft(10);
-		snrMarginLabel.setBounds(songRow.removeFromLeft(80));
-		snrMarginSlider.setBounds(songRow.removeFromLeft(120));
-		songRow.removeFromLeft(10);
-		minSyllablesLabel.setBounds(songRow.removeFromLeft(65));
-		minSyllablesSlider.setBounds(songRow);
-
-		bounds.removeFromTop(5);
-		auto songRow2 = bounds.removeFromTop(25);
-		minBoutSyllablesLabel.setBounds(songRow2.removeFromLeft(70));
-		minBoutSyllablesSlider.setBounds(songRow2.removeFromLeft(120));
-		songRow2.removeFromLeft(10);
-		boutGapLabel.setBounds(songRow2.removeFromLeft(65));
-		boutGapSlider.setBounds(songRow2.removeFromLeft(120));
+		auto captureRow = bounds.removeFromTop(25);
+		minSongLabel.setBounds(captureRow.removeFromLeft(60));
+		minSongSlider.setBounds(captureRow.removeFromLeft(120));
+		captureRow.removeFromLeft(10);
+		preRollLabel.setBounds(captureRow.removeFromLeft(70));
+		preRollSlider.setBounds(captureRow.removeFromLeft(150));
+		captureRow.removeFromLeft(10);
+		postRollLabel.setBounds(captureRow.removeFromLeft(85));
+		postRollSlider.setBounds(captureRow.removeFromLeft(150));
 
 		bounds.removeFromTop(5);
 	}
@@ -354,7 +242,7 @@ void Track::resized()
 	}
 
 	auto statusRow = bounds.removeFromTop(25);
-	capturesLabel.setBounds(statusRow.removeFromRight(220));
+	capturesLabel.setBounds(statusRow.removeFromRight(260));
 	statusLabel.setBounds(statusRow);
 
 	bounds.removeFromTop(5);
@@ -385,74 +273,62 @@ void Track::setChannelSpeed(int newSpeed)
     spectrogram.setTimeStretch(newSpeed);
 }
 
-void Track::setAmplitudeThreshold(float threshold)
+CaptureMode Track::getCaptureMode() const
 {
-    spectrogram.setAmplitudeThreshold(threshold);
+    return captureModeSelector.getSelectedId() == (int)CaptureMode::SongAndCalls ? CaptureMode::SongAndCalls
+                                                                                  : CaptureMode::Song;
 }
 
-void Track::setPreRollDuration(float seconds)
+Track::DetectorSettings Track::getDetectorSettings() const
 {
-    juce::ScopedLock lock(recordingLock);
-    preRollDuration = seconds;
-    recreatePreRollBuffers();
+    DetectorSettings s;
+    s.captureMode = getCaptureMode();
+    s.ratioThreshold = (float)ratioSlider.getValue();
+    s.snrMargin = (float)snrMarginSlider.getValue();
+    s.minSongSeconds = (float)minSongSlider.getValue();
+    s.preRoll = (float)preRollSlider.getValue();
+    s.postRoll = (float)postRollSlider.getValue();
+    return s;
 }
 
-void Track::setConfirmDuration(float seconds)
+void Track::setDetectorSettings(const DetectorSettings& s)
 {
-    juce::ScopedLock lock(recordingLock);
-    confirmDuration = seconds;
-    updateConfirmThresholds();
-    recreatePreRollBuffers(); // buffer headroom depends on confirmPatienceSamples
+    captureModeSelector.setSelectedId((int)s.captureMode, juce::dontSendNotification);
+    ratioSlider.setValue(s.ratioThreshold, juce::dontSendNotification);
+    snrMarginSlider.setValue(s.snrMargin, juce::dontSendNotification);
+    minSongSlider.setValue(s.minSongSeconds, juce::dontSendNotification);
+    preRollSlider.setValue(s.preRoll, juce::dontSendNotification);
+    postRollSlider.setValue(s.postRoll, juce::dontSendNotification);
+    applyDetectorSettings();
 }
 
 void Track::applyDetectorSettings()
 {
-    // The audio thread reads the detector mid-block and setDetectionWindow()
-    // reallocates its ring buffer, so the whole push has to happen under
-    // recordingLock. microphoneStarted() already holds it when it calls here -
-    // that nesting is deliberate and safe, juce::CriticalSection is recursive.
+    // The audio thread reads the detector and the pre-roll buffers mid-block,
+    // so the whole push happens under recordingLock. microphoneStarted() already
+    // holds it when it calls here - juce::CriticalSection is recursive.
     juce::ScopedLock lock(recordingLock);
 
-    float thr = (float)thresholdSlider.getValue();
-    soundDetector.setDefaultThreshold(thr);
-    soundDetector.setDetectionWindow((float)detectionWindowSlider.getValue());
-    soundDetector.setCrossingsThreshold((int)crossingsSlider.getValue());
-    soundDetector.setAdaptiveEnabled(adaptiveButton.getToggleState());
+    const auto s = getDetectorSettings();
+    songDetector.setCaptureMode(s.captureMode);
+    songDetector.setRatioThreshold(s.ratioThreshold);
+    songDetector.setSnrMarginDb(s.snrMargin);
 
-    songDetector.setSnrMarginDb((float)snrMarginSlider.getValue());
-    songDetector.setMinSyllables((int)minSyllablesSlider.getValue());
-    songDetector.setBoutGap((float)boutGapSlider.getValue());
-    minBoutSyllables = (int)minBoutSyllablesSlider.getValue();
-
-    spectrogram.setAmplitudeThreshold(thr);
-
-    silenceDuration = (float)silenceSlider.getValue();
-    updateSilenceThreshold();
-
-    confirmDuration = (float)confirmSlider.getValue();
-    updateConfirmThresholds();
-
-    updateSettingsSummary();
-}
-
-void Track::updateSilenceThreshold()
-{
-    if (currentSampleRate > 0.0 && currentBlockSize > 0)
-        silenceThreshold = juce::jmax(1, (int)((silenceDuration * currentSampleRate) / currentBlockSize));
-}
-
-void Track::updateConfirmThresholds()
-{
     if (currentSampleRate > 0.0)
     {
-        confirmActiveSamplesNeeded = (int)(confirmDuration * currentSampleRate);
-
-        // Give the candidate a few multiples of confirmDuration worth of elapsed
-        // time to accumulate that much *active* time before giving up. Real song
-        // bouts keep re-triggering; a single brief burst won't.
-        confirmPatienceSamples = juce::jmax((int)(confirmPatienceMinSeconds * currentSampleRate),
-                                             (int)(confirmActiveSamplesNeeded * confirmPatienceMultiplier));
+        postRollSamples = (int)(s.postRoll * currentSampleRate);
+        minSongSamples = (int)(s.minSongSeconds * currentSampleRate);
     }
+
+    // Resizing the ring discards its history, so only when pre-roll actually
+    // changed - and never mid-capture, where the ordered buffer is in use.
+    if (s.preRoll != preRollDuration && !capturing)
+    {
+        preRollDuration = s.preRoll;
+        recreatePreRollBuffers();
+    }
+
+    updateSettingsSummary();
 }
 
 void Track::recreatePreRollBuffers()
@@ -460,29 +336,21 @@ void Track::recreatePreRollBuffers()
     if (currentSampleRate <= 0.0)
         return;
 
-    // The syllable detector needs several syllables of evidence before it can
-    // call a bout, so it confirms up to getMaxDecisionLatencySeconds() AFTER the
-    // bout actually started. The ring has to hold that much extra history or the
-    // first syllables would already have been overwritten by the time we reach
-    // back for them. Costs about a second of audio per track.
+    // The detector recognises song up to getMaxDecisionLatencySeconds() after it
+    // started (it needs a share of its window to be song-like first), so the
+    // ring holds that much on top of the pre-roll - the back-dating would
+    // otherwise reach for audio already overwritten. Plus one block, because a
+    // capture's snapshot includes the block it was detected in.
     int preRollSamples = (int)(currentSampleRate * preRollDuration);
     int backdateSamples = (int)(currentSampleRate * songDetector.getMaxDecisionLatencySeconds());
-    int bufferSize = preRollSamples + backdateSamples;
+    int bufferSize = preRollSamples + backdateSamples + juce::jmax(currentBlockSize, 512);
     preRollBuffer.setSize(1, bufferSize);
     preRollBuffer.clear();
 
-    // Ordered buffer holds the pre-roll, plus everything buffered during the
-    // candidate (confirmation) phase, plus the existing file-creation-latency
-    // headroom - candidate audio is buffered the same bounded, no-allocation way
-    // audio already was while a file was still being created.
-    updateConfirmThresholds();
+    // Ordered buffer holds the snapshot plus whatever arrives while the file is
+    // still being created on the message thread.
     int fileCreationHeadroom = (int)(currentSampleRate * preFileHeadroomSeconds);
-    // Whichever detector is selected, the buffer has to cover the longest
-    // candidate either can produce - the syllable detector's is much longer,
-    // and the selector can be flipped at any time without a resize.
-    maxCandidateSamples = (int)(currentSampleRate * maxCandidateSeconds);
-    int headroom = juce::jmax(confirmPatienceSamples, maxCandidateSamples) + fileCreationHeadroom;
-    orderedPreRollBuffer.setSize(1, bufferSize + headroom);
+    orderedPreRollBuffer.setSize(1, bufferSize + fileCreationHeadroom);
     orderedPreRollBuffer.clear();
 
     preRollBufferIndex = 0;
@@ -526,29 +394,13 @@ void Track::setSettingsExpanded(bool expanded)
     settingsExpanded = expanded;
     settingsToggleButton.setButtonText(expanded ? "Hide Settings" : "Show Settings");
 
-    thresholdLabel.setVisible(expanded);
-    thresholdSlider.setVisible(expanded);
-    preRollLabel.setVisible(expanded);
-    preRollSlider.setVisible(expanded);
-    detectionWindowLabel.setVisible(expanded);
-    detectionWindowSlider.setVisible(expanded);
-    crossingsLabel.setVisible(expanded);
-    crossingsSlider.setVisible(expanded);
-    confirmLabel.setVisible(expanded);
-    confirmSlider.setVisible(expanded);
-    silenceLabel.setVisible(expanded);
-    silenceSlider.setVisible(expanded);
-    adaptiveButton.setVisible(expanded);
-    detectorLabel.setVisible(expanded);
-    detectorSelector.setVisible(expanded);
-    snrMarginLabel.setVisible(expanded);
-    snrMarginSlider.setVisible(expanded);
-    minSyllablesLabel.setVisible(expanded);
-    minSyllablesSlider.setVisible(expanded);
-    boutGapLabel.setVisible(expanded);
-    boutGapSlider.setVisible(expanded);
-    minBoutSyllablesLabel.setVisible(expanded);
-    minBoutSyllablesSlider.setVisible(expanded);
+    for (juce::Component* c : { (juce::Component*)&captureModeLabel, (juce::Component*)&captureModeSelector,
+                                (juce::Component*)&ratioLabel, (juce::Component*)&ratioSlider,
+                                (juce::Component*)&snrMarginLabel, (juce::Component*)&snrMarginSlider,
+                                (juce::Component*)&minSongLabel, (juce::Component*)&minSongSlider,
+                                (juce::Component*)&preRollLabel, (juce::Component*)&preRollSlider,
+                                (juce::Component*)&postRollLabel, (juce::Component*)&postRollSlider })
+        c->setVisible(expanded);
     settingsSummaryLabel.setVisible(!expanded);
 
     resized();
@@ -559,52 +411,81 @@ void Track::setSettingsExpanded(bool expanded)
 
 void Track::updateSettingsSummary()
 {
-    // Only summarise the settings that are actually in force - showing the
-    // crossing-counter's sliders while the syllable detector is armed would
-    // describe a detector that isn't the one making the decisions.
+    const auto s = getDetectorSettings();
     juce::String summary;
-
-    if (getUseSongDetector())
-    {
-        summary << "Syllables  |  SNR " << juce::String(snrMarginSlider.getValue(), 0) << " dB"
-                << "  |  Min syll. " << (int)minSyllablesSlider.getValue()
-                << "  |  Bout syll. " << (int)minBoutSyllablesSlider.getValue()
-                << "  |  Confirm " << juce::String(confirmSlider.getValue(), 2) << "s"
-                << "  |  Bout gap " << juce::String(boutGapSlider.getValue(), 2) << "s";
-    }
-    else
-    {
-        summary << "Crossings  |  Thr " << juce::String(thresholdSlider.getValue(), 2)
-                << "  |  Window " << juce::String(detectionWindowSlider.getValue(), 2) << "s"
-                << "  |  Crossings " << (int)crossingsSlider.getValue()
-                << "  |  Confirm " << juce::String(confirmSlider.getValue(), 2) << "s"
-                << "  |  Silence " << juce::String(silenceSlider.getValue(), 2) << "s"
-                << "  |  " << (adaptiveButton.getToggleState() ? "Adaptive" : "Fixed thr.");
-    }
-
-    summary << "  |  Pre-roll " << juce::String(preRollSlider.getValue(), 2) << "s";
+    summary << (s.captureMode == CaptureMode::Song ? "Song" : "Song + calls")
+            << "  |  Bird ratio " << juce::String(s.ratioThreshold, 1)
+            << "  |  Margin " << juce::String(s.snrMargin, 0) << " dB"
+            << "  |  Min song " << juce::String(s.minSongSeconds, 2) << "s"
+            << "  |  Pre-roll " << juce::String(s.preRoll, 1) << "s"
+            << "  |  Post-roll " << juce::String(s.postRoll, 1) << "s";
     settingsSummaryLabel.setText(summary, juce::dontSendNotification);
 }
 
-void Track::noteCaptureComplete()
+void Track::finishCapture(bool keep, double durationSeconds, double songSeconds, double preRollSeconds,
+                          bool incomplete)
 {
-    ++capturesCount;
+    stopRecordingToFile(); // blocking flush, so the file is complete before it is indexed or deleted
+
+    const auto file = captureFile;
+    captureFile = juce::File();
     auto t = juce::Time::getCurrentTime();
 
-    // Both detectors run on every block regardless of which one is armed, so
-    // these two counts are a like-for-like A/B on identical audio - the whole
-    // point of being able to switch between them without re-running anything.
-    capturesLabel.setText("Captured: " + juce::String(capturesCount)
-                          + "  [x" + juce::String(crossingsDetectorFires)
-                          + " / s" + juce::String(syllableDetectorFires) + "]"
+    if (keep && !incomplete && file.existsAsFile())
+    {
+        ++savedCount;
+
+        // One index per day folder: <Output>/<Track>/<YYYYMMDD>/songs.csv, next
+        // to the hour folders it lists. The WAVs remain the record of truth;
+        // this just saves opening each one to learn what it holds.
+        auto dayFolder = file.getParentDirectory().getParentDirectory();
+        auto index = dayFolder.getChildFile("songs.csv");
+        const bool isNew = !index.existsAsFile();
+        if (juce::FileOutputStream out(index); out.openedOk())
+        {
+            if (isNew)
+                out << "file,start,duration_s,song_s,pre_roll_s,mode,bird_ratio,level_margin_db\n";
+            const auto s = getDetectorSettings();
+            out << file.getRelativePathFrom(dayFolder).replaceCharacter('\\', '/') << ','
+                << captureStartTime.formatted("%Y-%m-%d %H:%M:%S")
+                << juce::String::formatted(".%03d", captureStartTime.getMilliseconds()) << ','
+                << juce::String(durationSeconds, 3) << ',' << juce::String(songSeconds, 3) << ','
+                << juce::String(preRollSeconds, 3) << ','
+                << (s.captureMode == CaptureMode::Song ? "song" : "song+calls") << ','
+                << juce::String(s.ratioThreshold, 2) << ',' << juce::String(s.snrMargin, 1) << '\n';
+        }
+        else
+        {
+            juce::Logger::writeToLog("Track '" + trackName + "': cannot write " + index.getFullPathName());
+        }
+
+        statusLabel.setText("Saved " + juce::String(durationSeconds, 1) + "s ("
+                            + juce::String(songSeconds, 1) + "s song)  -  listening...",
+                            juce::dontSendNotification);
+        juce::Logger::writeToLog("Track '" + trackName + "' saved " + file.getFileName()
+                                 + "  duration=" + juce::String(durationSeconds, 2)
+                                 + "s song=" + juce::String(songSeconds, 2) + "s");
+    }
+    else
+    {
+        ++discardedCount;
+        if (file.existsAsFile())
+            file.deleteFile();
+
+        const juce::String why = incomplete || (keep && !file.existsAsFile()) ? "file could not be written"
+                                                                              : "under min song";
+        statusLabel.setText("Discarded " + juce::String(songSeconds, 2) + "s of song (" + why + ")  -  listening...",
+                            juce::dontSendNotification);
+        if (incomplete)
+            juce::Logger::writeToLog("Track '" + trackName + "': capture discarded - the file was never ready");
+    }
+
+    capturesLabel.setText("Saved: " + juce::String(savedCount) + "   Discarded: " + juce::String(discardedCount)
                           + "  (last " + t.formatted("%H:%M:%S") + ")",
                           juce::dontSendNotification);
 
-    juce::Logger::writeToLog("Track '" + trackName + "' capture #" + juce::String(capturesCount)
-                             + " at " + t.toString(true, true)
-                             + "  [detector=" + (getUseSongDetector() ? "syllables" : "crossings")
-                             + " crossingsFired=" + juce::String(crossingsDetectorFires)
-                             + " syllablesFired=" + juce::String(syllableDetectorFires) + "]");
+    // A pre-roll change made mid-capture was deferred (see applyDetectorSettings).
+    applyDetectorSettings();
 }
 
 void Track::toggleRecording()
@@ -617,11 +498,11 @@ void Track::toggleRecording()
             juce::ScopedLock lock(recordingLock);
             duration = currentSampleRate > 0.0 ? recordedSamples / currentSampleRate : 0.0;
             recording = false;
-            waitingForTrigger = false;
             recordedSamples = 0;
         }
 
         stopRecordingToFile(); // blocking flush - done outside recordingLock
+        captureFile = juce::File();
 
         recordButton.setToggleState(false, juce::dontSendNotification);
         recordButton.setButtonText("Record");
@@ -629,11 +510,14 @@ void Track::toggleRecording()
                                getLookAndFeel().findColour(juce::TextButton::buttonColourId));
         statusLabel.setText("Recorded " + juce::String(duration, 2) + " seconds",
                            juce::dontSendNotification);
-        noteCaptureComplete();
     }
     else
     {
-        // Start manual recording (not armed mode)
+        // Manual and triggered recording share the one writer, so a manual
+        // recording takes over from the detector rather than racing it.
+        if (armed)
+            setArmed(false);
+
         juce::ScopedLock lock(recordingLock);
 
         if (currentSampleRate > 0.0)
@@ -642,13 +526,16 @@ void Track::toggleRecording()
 
             recordedSamples = 0;
             recording = true;
-            waitingForTrigger = false;
 
             recordButton.setToggleState(true, juce::dontSendNotification);
             recordButton.setButtonText("Stop");
             recordButton.setColour(juce::TextButton::buttonColourId, juce::Colours::red);
 
             statusLabel.setText("Recording...", juce::dontSendNotification);
+        }
+        else
+        {
+            recordButton.setToggleState(false, juce::dontSendNotification);
         }
     }
 }
@@ -660,56 +547,56 @@ void Track::toggleArmed()
 
 void Track::setArmed(bool shouldArm)
 {
-    bool needStopFile = false;
+    if (shouldArm == armed)
+        return;
+
+    if (shouldArm && recording)
+        toggleRecording(); // finish the manual recording first - they share the writer
+
+    bool endedCapture = false, keep = false, incomplete = false;
+    double duration = 0.0, song = 0.0, pre = 0.0;
 
     {
         juce::ScopedLock lock(recordingLock);
-
-        if (shouldArm == armed)
-            return;
 
         armed = shouldArm;
 
         if (armed)
         {
-            waitingForTrigger = true;
-            recording = false;
-            candidate = false;
-            candidateActiveSamples = 0;
-            candidateElapsedSamples = 0;
-            candidateSyllables = 0;
-            recordedSamples = 0;
-            silenceCounter = 0;
-            silenceStartSample = 0;
-            cooldownCounter = 0;
+            capturing = false;
             preRollPending = false;
             preRollPendingSamples = 0;
             overrunReported = false;
 
-            preRollValidSamples = 0;
-
             recreatePreRollBuffers();
-            soundDetector.clear();
             songDetector.clear();
         }
-        else
+        else if (capturing)
         {
-            waitingForTrigger = false;
-            recording = false;
-            candidate = false;
-            needStopFile = true;
+            // Disarming mid-capture keeps what was recorded if it qualifies, the
+            // same as if the post-roll had run out.
+            capturing = false;
+            ++captureGeneration;
+            endedCapture = true;
+            keep = captureSongSamples >= minSongSamples;
+            incomplete = preRollPending;
+            duration = captureSamples / currentSampleRate;
+            song = captureSongSamples / currentSampleRate;
+            pre = capturePreRollSamples / currentSampleRate;
+            preRollPending = false;
+            preRollPendingSamples = 0;
         }
     }
 
-    if (needStopFile)
-        stopRecordingToFile(); // blocking flush - outside recordingLock
+    if (endedCapture)
+        finishCapture(keep, duration, song, pre, incomplete);
 
     // UI (called on the message thread)
     armButton.setToggleState(armed, juce::dontSendNotification);
     armButton.setColour(juce::TextButton::buttonColourId,
                         armed ? juce::Colours::orange
                               : getLookAndFeel().findColour(juce::TextButton::buttonColourId));
-    statusLabel.setText(armed ? "Armed - waiting for trigger..." : "Ready",
+    statusLabel.setText(armed ? "Armed - listening..." : "Ready",
                         juce::dontSendNotification);
 }
 
@@ -741,14 +628,17 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
     if (!tryLock.isLocked())
         return; // Skip this buffer if we can't get lock immediately
 
-    // Armed mode - threshold-triggered recording
+    // Armed mode - song-triggered recording (FeedbackPlease's SongFileWriter
+    // model): a file starts when song starts, with the pre-roll and however long
+    // the detector took to be sure in front, and runs until song has been off
+    // for the post-roll. Song resuming within the post-roll extends the same
+    // file. Whether the file is KEPT is decided when it ends, by how much song
+    // it actually held - there is no confirmation phase and no cooldown.
     if (armed)
     {
-        // Always update pre-roll buffer while waiting for a trigger (this includes
-        // the cooldown period). Once a candidate/recording episode has started,
-        // the ordered buffer takes over and the rolling pre-roll buffer is left
-        // alone until we're back to waiting.
-        if (waitingForTrigger && preRollBuffer.getNumSamples() > 0)
+        // The ring runs continuously, captures included, so a song that starts
+        // right after a file ends still gets its full pre-roll.
+        if (preRollBuffer.getNumSamples() > 0)
         {
             int bufferSize = preRollBuffer.getNumSamples();
             for (int i = 0; i < numSamples; ++i)
@@ -759,207 +649,43 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
             preRollValidSamples = juce::jmin(bufferSize, preRollValidSamples + numSamples);
         }
 
-        // Both detectors run on every armed block, whatever is selected, and
-        // they run BEFORE the cooldown check. Two reasons: their noise-floor
-        // estimates must not go stale during the half-second cooldown (the old
-        // code returned before this point, so they did), and running both
-        // unconditionally is what makes the A/B tally a like-for-like comparison
-        // on identical audio.
-        soundDetector.processBuffer(samples, numSamples);
         songDetector.processBuffer(samples, numSamples);
+        songDetector.consumeDetection();   // the level below is what drives recording
+        const bool song = songDetector.isSongActive();
 
-        const bool useSong = useSongDetector.load(std::memory_order_relaxed);
-        const bool crossingsFired = soundDetector.consumeDetection();
-        const bool syllablesFired = songDetector.consumeDetection();
-
-        if (crossingsFired) ++crossingsDetectorFires;
-        if (syllablesFired) ++syllableDetectorFires;
-
-        // Handle cooldown period (prevent immediate re-trigger after stopping)
-        if (cooldownCounter > 0)
+        if (!capturing && song)
         {
-            cooldownCounter--;
+            // Snapshot the pre-roll, reaching back past it by however long the
+            // detector took to recognise the song, plus this block (already in
+            // the ring) so nothing between detection and the file is lost.
+            // Never reaches past what has been written since arming.
+            capturing = true;
+            overrunReported = false;
+            const int songSoFar = songDetector.getSongStartDelaySamples() + numSamples;
+            const int wantSamples = (int)(currentSampleRate * preRollDuration) + songSoFar;
+            snapshotPreRoll(juce::jmin(wantSamples, preRollValidSamples));
+            preRollPending = preRollPendingSamples > 0;
+            captureSamples = preRollPendingSamples;
+            capturePreRollSamples = juce::jmax(0, preRollPendingSamples - songSoFar);  // audio before the song began
+            captureSongSamples = 0;
+            samplesSinceSong = 0;
 
-            if (cooldownCounter == 0)
+            const int generation = ++captureGeneration;
+            const double bufferedSeconds = preRollPendingSamples / currentSampleRate;
+            juce::Component::SafePointer<Track> safeThis(this);
+            juce::MessageManager::callAsync([safeThis, bufferedSeconds, generation]()
             {
-                // Cooldown complete - ready for next trigger
-                juce::MessageManager::callAsync([this]()
+                if (auto* self = safeThis.getComponent())
                 {
-                    statusLabel.setText("Armed - waiting for trigger...", juce::dontSendNotification);
-                });
-            }
+                    if (self->captureGeneration.load() != generation)
+                        return;   // already ended (or disarmed) - finishCapture reports it
 
-            // Idle for display purposes during cooldown (detections above are
-            // deliberately discarded - that is what the cooldown is for).
-            spectrogram.updateDetectorState(useSong ? songDetector.getEnvelopeValue()
-                                                    : soundDetector.getEnvelopeValue(),
-                                             useSong ? songDetector.getEffectiveThreshold()
-                                                     : soundDetector.getEffectiveThreshold(), 0);
-
-            return;
-        }
-
-        bool detectorFired = useSong ? syllablesFired : crossingsFired;
-
-        // Confirmation gate. Both detectors get one; what counts as "still
-        // active" differs because the two report differently.
-        //
-        //   crossings  fires repeatedly while it likes the audio, so the gate
-        //              accumulates fired-block time (the original behaviour).
-        //   syllables  fires ONCE per bout, so the equivalent is time spent
-        //              with the bout still alive.
-        //
-        // Bypassing this for the syllable detector was a mistake: its own rule
-        // (4 syllables inside 1 s) turned out to be met constantly by cage
-        // noise, and with no gate every one of those became a file. Measured on
-        // 2.4 min of real no-song audio at 24 dB, false bouts have a median
-        // span of 0.27 s and 5 syllables, where real song bouts run 0.5-5.8 s
-        // and 4-56 syllables - so bout persistence, and especially total
-        // syllable count, is what actually separates them.
-        const int confirmNeeded = confirmActiveSamplesNeeded;
-        const bool boutStillAlive = useSong ? songDetector.isBoutActive() : detectorFired;
-
-        // Set when a candidate is confirmed on this exact callback, so the
-        // "recording" block below doesn't also append this block's samples to
-        // orderedPreRollBuffer a second time (they were already appended by the
-        // candidate branch just above it).
-        bool justConfirmedThisBlock = false;
-
-        if (waitingForTrigger)
-        {
-            if (detectorFired)
-            {
-                // Sound detected - don't commit to a file yet. A single
-                // qualifying detection window used to be enough to save a clip,
-                // which is why brief non-song bursts (a call, a hop, a cage
-                // bump) were getting saved as short files. Instead, start a
-                // "candidate" episode: buffer audio (pre-roll + everything from
-                // here on) and require the detector to keep firing for
-                // confirmDuration worth of accumulated active time before
-                // actually starting to record.
-                waitingForTrigger = false;
-                candidate = true;
-                candidateActiveSamples = numSamples;  // this block already qualified
-                candidateElapsedSamples = numSamples;
-                candidateSyllables = useSong ? songDetector.getSyllablesThisBout() : 0;
-                overrunReported = false;
-
-                // Snapshot the pre-roll now, into the ordered buffer. The
-                // syllable detector only confirms a bout once it has seen
-                // several syllables, so it reports how far back the bout really
-                // started and we reach that much further into the ring - without
-                // it, the opening syllables would be cut off the front of every
-                // capture. Never reaches past what this waiting period actually
-                // wrote (preRollValidSamples), so audio from before the previous
-                // capture can't be spliced on.
-                {
-                    const int wantSamples = (int)(currentSampleRate * preRollDuration)
-                                            + (useSong ? songDetector.getBoutStartDelaySamples() : 0);
-                    snapshotPreRoll(juce::jmin(wantSamples, preRollValidSamples));
+                    self->startRecordingToFile(bufferedSeconds);
+                    self->statusLabel.setText("Song - recording...", juce::dontSendNotification);
                 }
-
-                // Also buffer this triggering block right after the pre-roll, so
-                // no audio is lost between trigger and confirmation.
-                if (preRollPendingSamples + numSamples <= orderedPreRollBuffer.getNumSamples())
-                {
-                    orderedPreRollBuffer.copyFrom(0, preRollPendingSamples, samples, numSamples);
-                    preRollPendingSamples += numSamples;
-                }
-
-                juce::MessageManager::callAsync([this]()
-                {
-                    statusLabel.setText("Candidate - confirming...", juce::dontSendNotification);
-                });
-            }
+            });
         }
-        else if (candidate)
-        {
-            // Keep buffering audio since the initial trigger (bounded - sized in
-            // recreatePreRollBuffers() to cover confirmPatienceSamples).
-            if (preRollPendingSamples + numSamples <= orderedPreRollBuffer.getNumSamples())
-            {
-                orderedPreRollBuffer.copyFrom(0, preRollPendingSamples, samples, numSamples);
-                preRollPendingSamples += numSamples;
-            }
-            else if (!overrunReported)
-            {
-                overrunReported = true;
-                DBG("Track " + juce::String(channelNumber) + " candidate buffer full - discarding candidate");
-            }
-
-            candidateElapsedSamples += numSamples;
-            if (boutStillAlive)
-                candidateActiveSamples += numSamples;
-
-            // getSyllablesThisBout() resets to 0 the moment the bout ends, so
-            // keep the high-water mark rather than reading it at commit time.
-            if (useSong)
-                candidateSyllables = juce::jmax(candidateSyllables,
-                                                 songDetector.getSyllablesThisBout());
-
-            const bool syllableGateMet = !useSong || candidateSyllables >= minBoutSyllables;
-            // A bout that has already ended can never reach the syllable count,
-            // so give up immediately instead of waiting out the patience timer.
-            const bool boutGaveUp = useSong && !songDetector.isBoutActive() && !syllableGateMet;
-
-            // The crossing counter's patience is a short fixed window, because
-            // it re-fires continuously while it likes the audio. The syllable
-            // detector's candidate lasts as long as the bout does, and a real
-            // bout can take several seconds to reach the syllable count - so
-            // its only real limits are the bout ending (boutGaveUp, above) and
-            // the bounded candidate buffer. Using the short window here would
-            // abandon exactly the long bouts worth keeping.
-            // jmax guards the case where recreatePreRollBuffers() has not run yet
-            // (no sample rate); a zero cap would abandon every candidate instantly.
-            const int patienceNeeded = useSong ? juce::jmax(1, maxCandidateSamples)
-                                               : confirmPatienceSamples;
-
-            if (candidateActiveSamples >= confirmNeeded && syllableGateMet)
-            {
-                // Confirmed! Commit to a file - everything buffered since the
-                // original trigger (pre-roll + candidate audio) gets flushed to
-                // it once it's ready (see the "recording" block below).
-                candidate = false;
-                recording = true;
-                justConfirmedThisBlock = true;
-                silenceCounter = 0;
-                silenceStartSample = 0;
-                overrunReported = false;
-                preRollPending = true;
-                recordedSamples = 0;
-
-                juce::MessageManager::callAsync([this]()
-                {
-                    startRecordingToFile();
-                    statusLabel.setText("Recording (triggered)...", juce::dontSendNotification);
-                });
-            }
-            else if (boutGaveUp || candidateElapsedSamples >= patienceNeeded)
-            {
-                // Never sustained long enough - abandon. Nothing gets written
-                // to disk, unlike before, where a single qualifying window was
-                // enough to produce a saved file.
-                candidate = false;
-                waitingForTrigger = true;
-                preRollPending = false;
-                preRollPendingSamples = 0;
-                candidateSyllables = 0;
-                overrunReported = false;
-
-                // The pre-roll ring was left untouched through the candidate
-                // phase, so what it holds predates this episode. Drop it rather
-                // than let a rejected bout leak into the next capture.
-                preRollValidSamples = 0;
-
-                juce::MessageManager::callAsync([this]()
-                {
-                    statusLabel.setText("Armed - waiting for trigger...", juce::dontSendNotification);
-                });
-            }
-        }
-
-        // Handle recording
-        if (recording)
+        else if (capturing)
         {
             bool wroteToFile = false;
             {
@@ -977,25 +703,22 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
                         overrunReported = false;
                     }
 
-                    // Write current samples
                     const float* channelData[1] = { samples };
                     writer->write(channelData, numSamples);
-                    recordedSamples += numSamples;
                     wroteToFile = true;
                 }
             }
 
-            if (!wroteToFile && !justConfirmedThisBlock)
+            if (!wroteToFile)
             {
                 // File creation still pending - keep the audio in the bounded ordered
                 // buffer (no allocation on the audio thread). If it fills, we drop
-                // rather than block/allocate. (Skipped on the confirming block itself -
-                // its samples were already appended by the candidate branch above.)
-                int currentSize = preRollPendingSamples;
-                if (currentSize + numSamples <= orderedPreRollBuffer.getNumSamples())
+                // rather than block/allocate.
+                if (preRollPendingSamples + numSamples <= orderedPreRollBuffer.getNumSamples())
                 {
-                    orderedPreRollBuffer.copyFrom(0, currentSize, samples, numSamples);
-                    preRollPendingSamples = currentSize + numSamples;
+                    orderedPreRollBuffer.copyFrom(0, preRollPendingSamples, samples, numSamples);
+                    preRollPendingSamples += numSamples;
+                    preRollPending = true;
                 }
                 else if (!overrunReported)
                 {
@@ -1004,100 +727,50 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
                 }
             }
 
-            // Check for silence to auto-stop. Uses the same band-limited, adaptive
-            // signal as onset (envelope vs. the detector's own adaptive threshold)
-            // rather than a separate raw broadband RMS value - previously onset and
-            // offset were judged on two unrelated metrics, which could let broadband
-            // noise outside the song band hold a recording open indefinitely, or let
-            // a quiet-but-real passage of song get misread as silence.
-            // The syllable detector ends a bout on ONSET silence, not envelope
-            // silence: a zebra finch leaves hundreds of milliseconds between
-            // motifs, and judging that on the envelope chops one bout into
-            // several files. isBoutActive() already applies the bout-gap timer,
-            // so the silence counter below just tracks how long it has been off.
-            bool stillActive = useSong
-                ? songDetector.isBoutActive()
-                : soundDetector.getEnvelopeValue() > soundDetector.getEffectiveThreshold();
+            captureSamples += numSamples;
+        }
 
-            if (!stillActive)
+        if (capturing)
+        {
+            if (song)
             {
-                // First time detecting silence - mark where it started
-                if (silenceCounter == 0)
-                    silenceStartSample = recordedSamples;
-
-                silenceCounter++;
-
-                if (silenceCounter > silenceThreshold)
-                {
-                    // Silence detected - stop recording (queue to message thread!)
-                    auto durationTrimmed = silenceStartSample / currentSampleRate;
-
-                    recording = false;
-                    waitingForTrigger = true;
-                    silenceCounter = 0;
-                    silenceStartSample = 0;
-                    preRollPending = false;
-                    preRollPendingSamples = 0;
-
-                    // The cooldown and the detector reset exist because the
-                    // crossing counter can re-fire immediately on the same
-                    // decaying envelope it just triggered on. The syllable
-                    // detector structurally cannot: a new bout needs the previous
-                    // one to have ended (boutGap with no onset at all) and then
-                    // minSyllables fresh onsets inside a window. So it gets
-                    // neither, and consecutive bouts are not blocked.
-                    //
-                    // Clearing it was actively harmful. The reset discards the
-                    // converged noise floor, and the min-tracker then re-seeds
-                    // from a running minimum of whatever follows - which, if the
-                    // bird is still singing, is the song itself. Measured over
-                    // 119 real bouts, clearing at a bout onset puts the gate
-                    // 5.2 dB too high across the first second and loses 32% of
-                    // the syllables in it (18.5% over two seconds); 81% of bouts
-                    // lost at least one. With minBoutSyllables set high that can
-                    // drop the whole bout below the bar, not just its opening.
-                    if (!useSong)
-                    {
-                        cooldownCounter = cooldownThreshold;
-                        soundDetector.clear();
-                    }
-
-                    // The pre-roll ring still holds this capture's audio; drop it
-                    // so the next capture can't splice a slice of this one onto
-                    // its front. Harmless without a cooldown - the back-dating is
-                    // capped at what the ring has actually refilled, and anything
-                    // earlier than that is already in the file just written.
-                    preRollValidSamples = 0;
-
-                    // Stop file and update UI on message thread (NOT audio thread!)
-                    juce::MessageManager::callAsync([this, durationTrimmed]()
-                    {
-                        stopRecordingToFile();
-                        statusLabel.setText("Captured " + juce::String(durationTrimmed, 2) + "s - cooldown...",
-                                           juce::dontSendNotification);
-                        noteCaptureComplete();
-                    });
-                }
+                captureSongSamples += numSamples;
+                samplesSinceSong = 0;
             }
             else
             {
-                silenceCounter = 0; // Reset silence counter
-                silenceStartSample = 0; // Reset silence marker
+                samplesSinceSong += numSamples;
+            }
+
+            if (samplesSinceSong >= postRollSamples)
+            {
+                capturing = false;
+                ++captureGeneration;
+                const bool keep = captureSongSamples >= minSongSamples;
+                // The writer never became ready within the post-roll, so the
+                // file is missing its start - don't index a broken file.
+                const bool incomplete = preRollPending;
+                preRollPending = false;
+                preRollPendingSamples = 0;
+
+                const double duration = captureSamples / currentSampleRate;
+                const double songSeconds = captureSongSamples / currentSampleRate;
+                const double preSeconds = capturePreRollSamples / currentSampleRate;
+                juce::Component::SafePointer<Track> safeThis(this);
+                juce::MessageManager::callAsync([safeThis, keep, duration, songSeconds, preSeconds, incomplete]()
+                {
+                    if (auto* self = safeThis.getComponent())
+                        self->finishCapture(keep, duration, songSeconds, preSeconds, incomplete);
+                });
             }
         }
 
-        // Feed the live detector signals to the spectrogram overlay (envelope,
-        // adaptive threshold, and candidate/confirmed state) so the
-        // confirmation gate is visible on the scrolling display, not just
-        // inferable from the status text.
-        // Shows whichever detector is actually armed, so the overlay always
-        // describes the signal the recording decision is being made on.
-        int detectorStateForDisplay = recording ? 2 : (candidate ? 1 : 0);
-        spectrogram.updateDetectorState(useSong ? songDetector.getEnvelopeValue()
-                                                : soundDetector.getEnvelopeValue(),
-                                         useSong ? songDetector.getEffectiveThreshold()
-                                                 : soundDetector.getEffectiveThreshold(),
-                                         detectorStateForDisplay);
+        // Live overlay: the song fraction against the mode's threshold, shaded
+        // yellow while a capture is short of min song and green once it will be
+        // kept - so what the box is about to save is visible as it happens.
+        const int detectorStateForDisplay = !capturing ? 0 : (captureSongSamples >= minSongSamples ? 2 : 1);
+        spectrogram.updateDetectorState(songDetector.getFraction(), songDetector.getSongFraction(),
+                                        detectorStateForDisplay);
     }
     // Manual recording mode
     else if (recording)
@@ -1119,14 +792,10 @@ void Track::microphoneStarted(double sampleRate, int blockSize)
     currentSampleRate = sampleRate;
     currentBlockSize = blockSize;
 
-    // Configure sound detector for this sample rate, then push all UI values in
+    // Configure the detector for this sample rate, then push all UI values in
     // (this is what makes loaded/persisted detector settings actually take effect).
-    soundDetector.setSamplingRate(sampleRate);
     songDetector.setSamplingRate(sampleRate);
     applyDetectorSettings();
-
-    // Calculate cooldown threshold (0.5 seconds to prevent rapid re-triggering)
-    cooldownThreshold = juce::jmax(1, (int)((0.5f * sampleRate) / blockSize));
 
     // Update spectrogram with sample rate for frequency range calculation
     spectrogram.setSampleRate(sampleRate);
@@ -1143,18 +812,34 @@ void Track::microphoneStarted(double sampleRate, int blockSize)
 void Track::microphoneStopped()
 {
     bool wasRecording = false;
+    bool endedCapture = false, keep = false;
+    double duration = 0.0, song = 0.0, pre = 0.0;
     {
         juce::ScopedLock lock(recordingLock);
         wasRecording = recording;
         recording = false;
-        waitingForTrigger = false;
-        candidate = false;
+
+        if (capturing)
+        {
+            capturing = false;
+            ++captureGeneration;
+            endedCapture = true;
+            keep = captureSongSamples >= minSongSamples && !preRollPending;
+            duration = captureSamples / currentSampleRate;
+            song = captureSongSamples / currentSampleRate;
+            pre = capturePreRollSamples / currentSampleRate;
+            preRollPending = false;
+            preRollPendingSamples = 0;
+        }
     }
 
     // Close the file on the message thread so all writer teardown stays serialized there.
-    juce::MessageManager::callAsync([this, wasRecording]()
+    juce::MessageManager::callAsync([this, wasRecording, endedCapture, keep, duration, song, pre]()
     {
-        stopRecordingToFile();
+        if (endedCapture)
+            finishCapture(keep, duration, song, pre, false);
+        else
+            stopRecordingToFile();
 
         if (wasRecording)
         {
@@ -1177,8 +862,10 @@ void Track::microphoneError(const juce::String& errorMessage)
         wasActive = recording || armed;
         recording = false;
         armed = false;
-        waitingForTrigger = false;
-        candidate = false;
+        capturing = false;
+        ++captureGeneration;
+        preRollPending = false;
+        preRollPendingSamples = 0;
     }
 
     if (wasActive)
@@ -1210,7 +897,7 @@ void Track::microphoneError(const juce::String& errorMessage)
     }
 }
 
-void Track::startRecordingToFile()
+void Track::startRecordingToFile(double secondsAlreadyBuffered)
 {
     if (currentSampleRate <= 0.0)
         return;
@@ -1221,8 +908,10 @@ void Track::startRecordingToFile()
         return;
     }
 
-    // Get current time
-    auto now = juce::Time::getCurrentTime();
+    // Named for the file's first sample, which for a triggered capture is the
+    // start of the pre-roll rather than the moment song was recognised.
+    auto now = juce::Time::getCurrentTime() - juce::RelativeTime::seconds(secondsAlreadyBuffered);
+    captureStartTime = now;
 
     // Create folder structure: <Output>/TrackName/YYYYMMDD/HH/
     auto dayFolder = now.formatted("%Y%m%d");
@@ -1262,6 +951,7 @@ void Track::startRecordingToFile()
             // audio thread or overrun before the disk catches up.
             int fifoSamples = (int)(currentSampleRate * 10.0);
             threadedWriter.reset(new juce::AudioFormatWriter::ThreadedWriter(writer, backgroundThread, fifoSamples));
+            captureFile = outputFile;
 
             // Activate the writer
             const juce::ScopedLock sl(writerLock);

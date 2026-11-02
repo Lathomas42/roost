@@ -26,42 +26,20 @@ HistoryComponent::HistoryComponent(MainComponent& mainComponentToWatch)
         rescanDetections();
     };
 
-    addAndMakeVisible(snrMarginLabel);
-
-    addAndMakeVisible(snrMarginSlider);
-    snrMarginSlider.setRange(SongDetector::MIN_SNR_MARGIN_DB, SongDetector::MAX_SNR_MARGIN_DB, 1.0);
-    snrMarginSlider.setValue(SongDetector::DEFAULT_SNR_MARGIN_DB, juce::dontSendNotification);
-    snrMarginSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 50, 20);
-    snrMarginSlider.setTextValueSuffix(" dB");
-    snrMarginSlider.setTooltip("Syllables are counted at this margin above each clip's own noise "
-                                "floor. Match it to the box's Live-tab setting or the counts here "
-                                "won't correspond to what the detector saw.");
-    snrMarginSlider.onValueChange = [this]()
-    {
-        clearSyllableCache();
-        detectionListBox.repaint();
-
-        // Drop the stale overlay immediately rather than leaving the old gate
-        // drawn under a new margin; re-requesting queues the recompute, and the
-        // preview is filled back in when it lands.
-        if (previewedFile.existsAsFile())
-        {
-            spectrogramView.setAnalysis(nullptr);
-            spectrogramView.setAnalysis(analysisFor(previewedFile));
-        }
-    };
+    addAndMakeVisible(settingsLabel);
+    settingsLabel.setJustificationType(juce::Justification::centredLeft);
+    settingsLabel.setColour(juce::Label::textColourId, juce::Colours::grey);
+    settingsLabel.setTooltip("Clips are analysed with this box's current Live-tab detector settings "
+                             "(or the Detector Defaults if no track records into this folder), so the "
+                             "song seconds here are what the detector would measure now.");
 
     addAndMakeVisible(rangeSelector);
     rangeSelector.addItem("Last 48 Hours", 1);
     rangeSelector.addItem("Last 30 Days", 2);
     rangeSelector.setSelectedId(1, juce::dontSendNotification);
-    rangeSelector.onChange = [this]()
-    {
-        if (rangeSelector.getSelectedId() == 1)
-            rebuildHourlyHistogram();
-        else
-            rebuildDailyHistogram();
-    };
+    // The range decides which day folders are read at all, so changing it
+    // rescans (which also rebuilds the matching histogram).
+    rangeSelector.onChange = [this]() { rescanDetections(); };
 
     addAndMakeVisible(summaryLabel);
     summaryLabel.setJustificationType(juce::Justification::centredLeft);
@@ -109,8 +87,7 @@ void HistoryComponent::resized()
     refreshButton.setBounds(topRow.removeFromLeft(80));
 
     topRow.removeFromLeft(20);
-    snrMarginLabel.setBounds(topRow.removeFromLeft(80));
-    snrMarginSlider.setBounds(topRow.removeFromLeft(170));
+    settingsLabel.setBounds(topRow);
 
     bounds.removeFromTop(8);
     auto rangeRow = bounds.removeFromTop(26);
@@ -186,6 +163,15 @@ void HistoryComponent::rescanDetections()
     auto trackName = trackSelector.getText();
     auto recordingFolder = mainComponent.getRecordingFolder();
 
+    {
+        const auto s = mainComponent.getDetectorSettingsFor(trackName);
+        settingsLabel.setText(juce::String("Analysed as: ")
+                                  + (s.captureMode == CaptureMode::Song ? "Song" : "Song + calls")
+                                  + ", bird ratio " + juce::String(s.ratioThreshold, 1)
+                                  + ", min song " + juce::String(s.minSongSeconds, 2) + " s",
+                              juce::dontSendNotification);
+    }
+
     if (trackName.isEmpty() || !recordingFolder.isDirectory())
     {
         if (recordingFolder.isDirectory())
@@ -198,21 +184,31 @@ void HistoryComponent::rescanDetections()
         return;
     }
 
+    // Only the selected range is read. Captures live in <YYYYMMDD>/<HH> folders,
+    // so whole days and hours older than the range are skipped by name without
+    // ever being listed - a box with weeks of history no longer costs a full walk.
+    const bool lastDays = rangeSelector.getSelectedId() == 2;
+    const auto cutoff = juce::Time::getCurrentTime()
+                        - (lastDays ? juce::RelativeTime::days(30.0) : juce::RelativeTime::hours(48.0));
+
     auto trackFolder = recordingFolder.getChildFile(trackName);
-    auto files = trackFolder.findChildFiles(juce::File::findFiles, true, "*.wav");
+    juce::Array<juce::File> files;
+    collectFilesSince(trackFolder, cutoff, files, 0);
 
     for (auto& f : files)
     {
         Detection d;
         d.file = f;
         d.timestamp = f.getLastModificationTime();
-        allDetectionsForTrack.add(d);
+        if (d.timestamp >= cutoff)   // the oldest day/hour folder kept straddles the cutoff
+            allDetectionsForTrack.add(d);
     }
 
     std::sort(allDetectionsForTrack.begin(), allDetectionsForTrack.end(),
               [](const Detection& a, const Detection& b) { return a.timestamp > b.timestamp; });
 
-    juce::String summary = juce::String(allDetectionsForTrack.size()) + " total detections for " + trackName;
+    juce::String summary = juce::String(allDetectionsForTrack.size()) + " detections in the last "
+                           + (lastDays ? "30 days" : "48 hours") + " for " + trackName;
     if (allDetectionsForTrack.size() > maxListedDetections)
         summary << " (showing most recent " << maxListedDetections << ")";
     summaryLabel.setText(summary, juce::dontSendNotification);
@@ -223,6 +219,51 @@ void HistoryComponent::rescanDetections()
         rebuildHourlyHistogram();
 
     detectionListBox.updateContent();
+}
+
+void HistoryComponent::collectFilesSince(const juce::File& folder, juce::Time cutoff,
+                                         juce::Array<juce::File>& out, int depth)
+{
+    // Names Track writes: YYYYMMDD day folders holding HH hour folders. A
+    // folder named neither (e.g. a box nested one level deeper) is searched,
+    // but only a couple of levels down, so a stray tree can't bring back the
+    // full walk.
+    auto dayStart = [](const juce::String& name, juce::Time& t)
+    {
+        if (name.length() != 8 || !name.containsOnly("0123456789"))
+            return false;
+        t = juce::Time(name.substring(0, 4).getIntValue(), name.substring(4, 6).getIntValue() - 1,
+                       name.substring(6, 8).getIntValue(), 0, 0);
+        return true;
+    };
+
+    out.addArray(folder.findChildFiles(juce::File::findFiles, false, "*.wav"));
+
+    for (auto& sub : folder.findChildFiles(juce::File::findDirectories, false))
+    {
+        const auto name = sub.getFileName();
+        juce::Time day;
+
+        if (dayStart(name, day))
+        {
+            if (day + juce::RelativeTime::days(1.0) <= cutoff)
+                continue;   // the whole day is before the range
+
+            out.addArray(sub.findChildFiles(juce::File::findFiles, false, "*.wav"));
+            for (auto& hourDir : sub.findChildFiles(juce::File::findDirectories, false))
+            {
+                const auto h = hourDir.getFileName();
+                const bool isHour = h.length() == 2 && h.containsOnly("0123456789");
+                if (isHour && day + juce::RelativeTime::hours(h.getIntValue() + 1.0) <= cutoff)
+                    continue;   // the whole hour is before the range
+                out.addArray(hourDir.findChildFiles(juce::File::findFiles, true, "*.wav"));
+            }
+        }
+        else if (depth < 2)
+        {
+            collectFilesSince(sub, cutoff, out, depth + 1);
+        }
+    }
 }
 
 void HistoryComponent::rebuildHourlyHistogram()
@@ -298,12 +339,17 @@ void HistoryComponent::probeDurationIfNeeded(Detection& d)
 
 std::shared_ptr<const SongAnalysis> HistoryComponent::analysisFor(const juce::File& f)
 {
-    const juce::String key = f.getFullPathName();
+    // Keyed by path AND the box's settings: retuning a box on the Live tab
+    // makes its clips miss the cache and be re-analysed with the new values,
+    // with nothing to invalidate.
+    const auto settings = mainComponent.getDetectorSettingsFor(trackSelector.getText());
+    const juce::String path = f.getFullPathName();
+    const juce::String key = path + "|" + SongAnalysis::keyFor(settings);
 
     {
         const juce::ScopedLock sl(cacheLock);
-        auto it = syllableCache.find(key);
-        if (it != syllableCache.end())
+        auto it = analysisCache.find(key);
+        if (it != analysisCache.end())
             return it->second;
 
         if (analysisInFlight.count(key) > 0)
@@ -312,31 +358,22 @@ std::shared_ptr<const SongAnalysis> HistoryComponent::analysisFor(const juce::Fi
         analysisInFlight.insert(key);
     }
 
-    const float snr = (float)snrMarginSlider.getValue();
-    const int generation = cacheGeneration.load(std::memory_order_acquire);
     juce::Component::SafePointer<HistoryComponent> safeThis(this);
 
-    analysisPool.addJob([this, safeThis, f, key, snr, generation]()
+    analysisPool.addJob([this, safeThis, f, key, path, settings]()
     {
-        auto result = std::make_shared<const SongAnalysis>(SongAnalysis::fromFile(f, snr));
+        auto result = std::make_shared<const SongAnalysis>(SongAnalysis::fromFile(f, settings));
 
         {
             const juce::ScopedLock sl(cacheLock);
-
-            // Margin changed while this was running. Both maps were already
-            // cleared by clearSyllableCache(), and any in-flight entry for this
-            // path now belongs to a newer request - so touch nothing and leave.
-            if (generation != cacheGeneration.load(std::memory_order_acquire))
-                return;
-
             analysisInFlight.erase(key);
-            syllableCache[key] = result;
+            analysisCache[key] = result;
         }
 
         // The pool is drained in the destructor before members go away, so the
         // capture above stays valid for the job itself - but this hop lands
         // later, on the message thread, where the component may already be gone.
-        juce::MessageManager::callAsync([safeThis, key]()
+        juce::MessageManager::callAsync([safeThis, path]()
         {
             if (auto* self = safeThis.getComponent())
             {
@@ -344,27 +381,13 @@ std::shared_ptr<const SongAnalysis> HistoryComponent::analysisFor(const juce::Fi
 
                 // If this is the clip currently being previewed, the overlay was
                 // drawn before the analysis existed - push it in now.
-                if (self->previewedFile.getFullPathName() == key)
+                if (self->previewedFile.getFullPathName() == path)
                     self->spectrogramView.setAnalysis(self->analysisFor(self->previewedFile));
             }
         });
     });
 
     return nullptr;
-}
-
-void HistoryComponent::clearSyllableCache()
-{
-    // Invalidate first, then drop only the jobs that haven't started. Waiting for
-    // running ones would stall the message thread for as long as a file takes to
-    // analyse, on every step of a slider drag; the generation check in the job
-    // discards their results instead.
-    cacheGeneration.fetch_add(1, std::memory_order_acq_rel);
-    analysisPool.removeAllJobs(false, 0);
-
-    const juce::ScopedLock sl(cacheLock);
-    syllableCache.clear();
-    analysisInFlight.clear();
 }
 
 int HistoryComponent::getNumRows()
@@ -384,7 +407,6 @@ void HistoryComponent::paintListBoxItem(int rowNumber, juce::Graphics& g, int wi
     probeDurationIfNeeded(d); // cheap (header-only read), lazy so only visible rows are probed
 
     auto analysis = analysisFor(d.file);        // null until the background pass lands
-    const int syllables = analysis ? analysis->maxBoutSyllables : -1;
 
     g.setFont(13.0f);
 
@@ -399,25 +421,24 @@ void HistoryComponent::paintListBoxItem(int rowNumber, juce::Graphics& g, int wi
                juce::Justification::centredRight);
     x += 60;
 
-    // Syllable count is the number the "Bout syll." control is set against, so it
-    // gets the emphasis: brighter, and greyed while still being counted.
-    if (syllables < 0)
+    // Seconds of song, the number "Min song" is set against: green if the box
+    // would keep this clip with its current settings, grey if it would not
+    // (e.g. clips saved by the old detector), and "..." while being analysed.
+    if (analysis == nullptr)
     {
         g.setColour(juce::Colours::grey);
         g.drawText("...", x, 0, 46, height, juce::Justification::centredRight);
     }
     else
     {
-        g.setColour(syllables >= 25 ? juce::Colours::limegreen
-                                     : (syllables >= 10 ? juce::Colours::white
-                                                        : juce::Colours::grey));
-        g.drawText(juce::String(syllables), x, 0, 46, height, juce::Justification::centredRight);
+        g.setColour(analysis->wouldKeep() ? juce::Colours::limegreen : juce::Colours::grey);
+        g.drawText(juce::String(analysis->songSeconds, 1), x, 0, 46, height, juce::Justification::centredRight);
     }
     x += 52;
 
     g.setColour(juce::Colours::grey);
-    g.drawText("syll", x, 0, 32, height, juce::Justification::centredLeft);
-    x += 38;
+    g.drawText("s song", x, 0, 44, height, juce::Justification::centredLeft);
+    x += 50;
 
     g.setColour(juce::Colours::lightgrey);
     g.drawText(d.file.getFileName(), x, 0, juce::jmax(0, width - x - 6), height,
@@ -436,9 +457,8 @@ void HistoryComponent::listBoxItemClicked(int row, const juce::MouseEvent&)
     juce::String detail = d.file.getFileName()
                           + "  (" + d.timestamp.formatted("%Y-%m-%d %H:%M:%S") + ")";
     if (analysis != nullptr)
-        detail << "   -   " << analysis->maxBoutSyllables << " syllables in longest bout, "
-               << analysis->totalSyllables << " total, at "
-               << juce::String(snrMarginSlider.getValue(), 0) << " dB margin";
+        detail << "   -   " << juce::String(analysis->songSeconds, 2) << " s song, "
+               << (analysis->wouldKeep() ? "would be kept" : "would be discarded");
 
     detailLabel.setText(detail, juce::dontSendNotification);
 

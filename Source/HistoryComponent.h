@@ -57,34 +57,33 @@ private:
     void timerCallback() override;
     void rescanTrackList();
     void rescanDetections();
+    // WAVs under `folder` that can be from `cutoff` onwards, skipping day/hour
+    // folders that end before it. See rescanDetections().
+    static void collectFilesSince(const juce::File& folder, juce::Time cutoff,
+                                  juce::Array<juce::File>& out, int depth);
     void rebuildHourlyHistogram();
     void rebuildDailyHistogram();
     void probeDurationIfNeeded(Detection& d);
 
-    // Syllable count per clip, produced by running the real SongDetector over the
-    // file rather than reimplementing its onset logic - so the number shown here
-    // is by construction the same one the live detector counts, and the two can't
-    // drift apart. This is the number the "Bout syll." control is calibrated
+    // Seconds of song per clip, produced by running the real SongDetector over
+    // the file with the box's own settings rather than reimplementing it - so the
+    // number shown here is by construction the one the live detector measures,
+    // and the two can't drift apart. This is the number "Min song" is set
     // against, which is why it belongs in the review tab.
     //
     // Unlike the duration probe (a header read), this reads and analyses the
     // whole file, so it runs on a pool and the row shows a placeholder until the
-    // result lands. Results are cached by path so the 30 s rescan - which rebuilds
-    // allDetectionsForTrack from scratch - doesn't discard the work.
+    // result lands. Results are cached by path + settings so the 30 s rescan -
+    // which rebuilds allDetectionsForTrack from scratch - doesn't discard the work.
     // Null while the background pass is still running. The whole analysis is
-    // cached, not just the count, because the preview panel draws the same
-    // per-frame traces - computing it twice would double the work for no reason.
+    // cached, not just the number, because the preview panel draws the same
+    // per-column traces - computing it twice would double the work for no reason.
     std::shared_ptr<const SongAnalysis> analysisFor(const juce::File& f);
-    void clearSyllableCache();                // after the SNR margin changes
 
     juce::ThreadPool analysisPool{ 2 };
     juce::CriticalSection cacheLock;
-    std::map<juce::String, std::shared_ptr<const SongAnalysis>> syllableCache;
+    std::map<juce::String, std::shared_ptr<const SongAnalysis>> analysisCache;
     std::set<juce::String> analysisInFlight;
-    // Bumped whenever the SNR margin changes. A job already running carries the
-    // old margin, and waiting for it would block the message thread mid-drag, so
-    // instead it is allowed to finish and its result is discarded on arrival.
-    std::atomic<int> cacheGeneration{ 0 };
 
     MainComponent& mainComponent;
     juce::AudioFormatManager formatManager; // shared, registered once - used to probe clip durations
@@ -93,12 +92,9 @@ private:
     juce::ComboBox trackSelector;
     juce::TextButton refreshButton{ "Refresh" };
 
-    // The syllable count depends on the SNR margin, and each box is tuned
-    // differently - counting a quiet box's clips at another box's margin would
-    // give a number that doesn't match anything. Exposed here so the review
-    // matches whatever that box is actually running.
-    juce::Label snrMarginLabel{ {}, "SNR margin:" };
-    juce::Slider snrMarginSlider;
+    // Which settings the clips are analysed with (the selected box's, taken
+    // from its live track - see MainComponent::getDetectorSettingsFor).
+    juce::Label settingsLabel;
 
     juce::ComboBox rangeSelector; // "Last 48 Hours" / "Last 30 Days"
     juce::Label summaryLabel;

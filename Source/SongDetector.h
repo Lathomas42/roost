@@ -5,51 +5,54 @@
     Created: 9 Aug 2026
     Author:  Latho
 
-    Syllable-onset song detector - the replacement for SoundDetector's
-    threshold-crossing counter.
+    Spectral-shape song detector, ported from FeedbackPlease's SongDetector
+    (itself a streaming port of the LabVIEW DetectBirdSong.vi).
 
-    The crossing counter conflated two questions into one number, and answered
-    neither reliably:
+    The syllable-onset detector this replaces judged song on LEVEL alone (band
+    energy against the noise floor, then onset rhythm), and cage noise - hops,
+    wing flaps, beak wipes - has plenty of level and plenty of onsets. What it
+    does not have is the SHAPE of song: those sounds put most of their energy
+    below 1 kHz, song puts it above 2 kHz. So every hop, a spectrogram column
+    is computed from the last ~46 ms and asks:
 
-        (a) is there song-band energy?      - a LEVEL question
-        (b) is it rhythmic at song tempo?   - a TIMING question
+        ratio  = mean power per bin in the bird band   [birdLow, birdHigh]
+               / mean power per bin in the non-bird band [0, nonBirdCutoff]
+        level  = bird-band level in dB, against the box's own noise floor
 
-    Counting crossings of a moving threshold answers (b) using the machinery of
-    (a), so the measurement destroys the thing it measures: with the shipped
-    50 ms envelope release a FIXED threshold produces literally zero crossings
-    on perfectly rhythmic input, and the crossings actually observed in the
-    field came mostly from the adaptive threshold sweeping up through a roughly
-    flat envelope rather than from the envelope crossing a line.
+        songLike = ratio > ratioThreshold  AND  level > floor + snrMargin
 
-    This detector separates the two:
+    The level test is the one addition to the FeedbackPlease detector. FP runs
+    behind an NI card in a noisy rig where the low band is never empty; a quiet
+    sound box with an audio interface is close to white hiss, which has a ratio
+    of ~1 and would read as song-like all night. The floor is a minimum tracker,
+    frozen during song, so song cannot drag the gate up after itself.
 
-        LEVEL GATE   absolute, per-box, adapts to the background noise floor.
-                     Answers "is a bout happening". LATCHED for the duration of
-                     a bout so the decision boundary never moves mid-song.
+    Song is then a matter of persistence, not of any one column:
 
-        ONSET FINDER relative and therefore level-INVARIANT: a syllable is a
-                     RISE in dB above the trailing local minimum. A 15 dB rise
-                     reads the same at -60 dBFS as at -20 dBFS, so a quiet
-                     distant bird and a loud close one need no retuning, and it
-                     does not matter where the gate happens to sit.
+        fraction = share of the last 0.5 s of columns that were songLike
+        song     = fraction > songFraction
 
-    Signal path, per frame (~2.9 ms of audio):
+    That one threshold is what separates the two capture modes (see
+    CaptureMode). A call is a ~100 ms harmonic stack - spectrally it IS song -
+    so it fills 20-30% of the window and passes at 0.2; song keeps the window
+    more than half full for seconds at a time, which a run of calls almost never
+    does. Track's post-roll keeps a bout with inter-motif gaps in one file.
 
-        raw -> band-pass -> mean square -> dB -> rise above trailing min
-            -> onset (with refractory + minimum syllable duration)
-            -> >= minSyllables onsets inside a 1 s window -> bout
+    Defaults were set against Roost's own captures (E:\Audio\Roost, Oct 2026):
+    a hand-labelled sample of 96 files (52 cage noise, 41 calls, 3 song) plus
+    song and call episodes cut from 2 h of continuous Turq47 recording. With
+    them, Song mode kept every song bout and no cage noise or calls; Song+calls
+    kept every call not clipped by the start of its file, and 1 of 56 noise
+    files. The old onset detector, on the same 98-minute recording, opened 391
+    bouts where this opens 14 (2 song, 12 calls).
 
-    A bout ends when no onset has occurred for boutGapSeconds - not when the
-    envelope goes quiet - so a whole bout, inter-motif gaps included, lands in
-    one file instead of being chopped at every gap.
+    FeedbackPlease's 0-1 kHz non-bird band and 3-10 kHz bird band are moved
+    down here: zebra finch song has fundamentals around 500-700 Hz and noisy
+    broadband syllables, and with the FP bands song read as LESS bird-like than
+    calls. Cage thumps sit below 500 Hz.
 
-    Real-time safe: fixed-size storage, no allocation and no locks in
-    processBuffer(). Per-frame work is O(kMaxOnsets), done once per ~2.9 ms
-    rather than per sample, so this is cheaper than the detector it replaces.
-
-    Parameter defaults were chosen by sweeping 1,620 real captures; only
-    snrMarginDb and minSyllables measurably changed the outcome, so everything
-    else below is a compile-time constant on purpose.
+    Real-time safe: all buffers (including the FFT) are allocated in
+    setSamplingRate(); processBuffer() does not allocate or lock.
 
   ==============================================================================
 */
@@ -57,265 +60,168 @@
 #pragma once
 #include <JuceHeader.h>
 
+// What a box records. Values double as ComboBox item ids and are persisted.
+enum class CaptureMode : int
+{
+    Song = 1,           // singing only - calls and cage noise are rejected
+    SongAndCalls = 2    // any vocalisation - only cage noise is rejected
+};
+
 class SongDetector
 {
 public:
     //==========================================================================
-    // The only two parameters that measurably changed the outcome across a
-    // 1,620-clip sweep. Everything else is a constant below.
-    static constexpr float DEFAULT_SNR_MARGIN_DB = 12.0f;  // gate = noise floor + this
-    static constexpr int   DEFAULT_MIN_SYLLABLES = 4;      // onsets needed inside the window
-    static constexpr float DEFAULT_BOUT_GAP = 0.7f;        // s without an onset that ends a bout
+    // User-facing parameters.
+    static constexpr float DEFAULT_RATIO_THRESHOLD = 1.0f;  // bird / non-bird mean power per bin
+    static constexpr float DEFAULT_SNR_MARGIN_DB = 10.0f;   // bird-band level over the noise floor
 
-    static constexpr float MIN_SNR_MARGIN_DB = 3.0f;
+    static constexpr float MIN_RATIO_THRESHOLD = 0.1f;
+    static constexpr float MAX_RATIO_THRESHOLD = 20.0f;
+    static constexpr float MIN_SNR_MARGIN_DB = 0.0f;
     static constexpr float MAX_SNR_MARGIN_DB = 30.0f;
 
-    // Band-pass edges - matches the band drawn on the spectrogram.
-    static constexpr float DEFAULT_LOW_CUT = 500.0f;
-    static constexpr float DEFAULT_HIGH_CUT = 8000.0f;
+    // Per-mode presets: the song fraction, and the seconds of detected song a
+    // capture needs before Track keeps it (one call is ~0.4 s detected; a song
+    // bout is 1.5 s and up).
+    static constexpr float SONG_MODE_FRACTION = 0.5f;
+    static constexpr float CALL_MODE_FRACTION = 0.2f;
+    static constexpr float SONG_MODE_MIN_SONG_SECONDS = 1.0f;
+    static constexpr float CALL_MODE_MIN_SONG_SECONDS = 0.25f;
+
+    static float songFractionFor(CaptureMode m) { return m == CaptureMode::Song ? SONG_MODE_FRACTION : CALL_MODE_FRACTION; }
+    static float defaultMinSongSecondsFor(CaptureMode m) { return m == CaptureMode::Song ? SONG_MODE_MIN_SONG_SECONDS : CALL_MODE_MIN_SONG_SECONDS; }
+
+    // Bands (Hz). Bird band covers zebra finch harmonic stacks; the non-bird band
+    // is where cage thumps, hum and handling noise live.
+    static constexpr float DEFAULT_BIRD_LOW = 1500.0f;
+    static constexpr float DEFAULT_BIRD_HIGH = 8000.0f;
+    static constexpr float DEFAULT_NON_BIRD_CUTOFF = 500.0f;
 
     //==========================================================================
-    // Fixed constants. Each was swept independently over the corpus and moved
-    // the keep rate by at most a few points across its whole useful range, so
-    // exposing them would be handing the user a knob that does nothing.
-    static constexpr float kRiseDb = 6.0f;              // dB above trailing min = a syllable
-    static constexpr float kWindowSeconds = 1.0f;       // rhythm is judged over this
-    static constexpr float kTrailSeconds = 0.060f;      // trailing-minimum lookback
-    static constexpr float kRefractorySeconds = 0.030f; // one syllable can't count twice
+    // Fixed constants (FeedbackPlease defaults, scaled to seconds so the
+    // detector behaves the same at any device rate).
+    static constexpr float kAnalysisSeconds = 0.05f;      // window = largest power of 2 <= this
+    static constexpr float kHopSeconds = 0.005f;          // one spectrogram column per hop
+    static constexpr float kSongWindowSeconds = 0.5f;     // the box kernel ("Song Duration")
 
-    // A syllable must SUSTAIN above the gate for this long. This is what
-    // separates a real syllable from a beak click, and it is the one constant
-    // here with a genuinely narrow valid band: measured against hand-checked
-    // clips, anything in 21-25 ms classifies every probe correctly - below 21 ms
-    // a burst of clicks reads as a run of syllables, above 25 ms the fastest
-    // singers (46 ms inter-onset) start being rejected. 23 ms is the centre.
-    static constexpr float kMinSyllableSeconds = 0.023f;
-    static constexpr float kDutyLow = 0.10f;            // below: isolated impulses
-    static constexpr float kDutyHigh = 0.95f;           // above: continuous noise (fan, water)
-
-    // Noise floor = minimum over kNoiseSubBlocks x kNoiseSubBlockSeconds.
-    // A minimum-tracker (rather than an average) cannot be dragged up by song,
-    // which is what made the old adaptive threshold a feedback loop on its own
-    // input. Song always leaves gaps; it would have to exceed the whole window
-    // with no gap at all to move this.
+    // Noise floor = minimum bird-band level over kNoiseSubBlocks sub-blocks.
     static constexpr float kNoiseSubBlockSeconds = 0.75f;
-    static constexpr int   kNoiseSubBlocks = 8;         // -> 6 s of history
-
-    // Target frame length. Everything downstream is expressed in frames, so the
-    // detector behaves identically at any sample rate.
-    //
-    // 2.9 ms rather than something coarser because the minimum-syllable test
-    // above needs the resolution: at ~5.8 ms frames, "23 ms syllable" and "10 ms
-    // click" are 4 frames vs 2, and no threshold in between separates the
-    // fastest real syllables from the longest clicks - the whole decision fell
-    // inside one frame of quantisation. Halving the frame resolved it.
-    static constexpr float kTargetFrameSeconds = 1.0f / 344.0f;  // ~2.91 ms
+    static constexpr int   kNoiseSubBlocks = 8;           // -> 6 s of history
 
     //==========================================================================
     SongDetector() = default;
     ~SongDetector() = default;
 
-    // Configuration (message thread; callers must serialise against the audio
-    // thread the same way Track does for SoundDetector).
+    // Configuration (message thread; callers serialise against the audio thread).
+    // setSamplingRate() allocates and clears; the setters below don't.
     void setSamplingRate(double sampleRate);
+    void setRatioThreshold(float ratio);
+    void setSongFraction(float fraction);
+    void setCaptureMode(CaptureMode m) { setSongFraction(songFractionFor(m)); }
     void setSnrMarginDb(float db);
-    void setMinSyllables(int syllables);
-    void setBoutGap(float seconds);
-    void setBandpass(float lowHz, float highHz);
-    void setBandpassEnabled(bool enabled) { bandpassEnabled = enabled; }
+    void setBands(float birdLowHz, float birdHighHz, float nonBirdCutoffHz);
 
+    float getRatioThreshold() const { return ratioThreshold; }
+    float getSongFraction() const { return songFraction; }
     float getSnrMarginDb() const { return snrMarginDb; }
-    int   getMinSyllables() const { return minSyllables; }
-    float getBoutGap() const { return boutGapSeconds; }
-    // Samples per analysis frame. Offline callers feed the detector one hop at a
-    // time so the per-frame diagnostics below can be sampled at full resolution
-    // instead of once per arbitrary block (see SongAnalysis).
-    int   getHopSamples() const { return hopSamples; }
+
+    // Samples per spectrogram column. Offline callers feed one hop at a time so
+    // the per-column diagnostics can be read at full resolution (see SongAnalysis).
+    int getHopSamples() const { return hopSamples; }
+    double getHopSeconds() const { return samplingRate > 0.0 ? hopSamples / samplingRate : 0.0; }
 
     //==========================================================================
-    // Audio thread.
+    // Audio thread. Returns true on the buffer where song starts.
     bool processBuffer(const float* samples, int numSamples);
 
-    // Edge: true once per bout, when the bout is first confirmed.
+    // Edge: true once per song, when it is first recognised.
     bool consumeDetection();
-    bool isDetected() const { return detected.load(std::memory_order_acquire); }
+    // Level: true while song is detected (fraction > songFraction).
+    bool isSongActive() const { return songActive; }
 
-    // Level: true for the whole bout. This is what should drive "keep
-    // recording" - it ends on onset silence, not envelope silence.
-    bool isBoutActive() const { return boutActive; }
-
-    //==========================================================================
-    // How far back the confirmed bout actually started. The rhythm test needs
-    // several syllables of evidence, so a bout is confirmed up to kWindowSeconds
-    // AFTER its first syllable. Track uses this to back-date the capture so the
-    // start of the bout isn't clipped off the front of the file.
-    int getBoutStartDelaySamples() const { return boutStartDelaySamples; }
-
-    // Worst-case value of the above - used to size the pre-roll ring so the
-    // back-dating never has to reach for audio that has already been discarded.
-    float getMaxDecisionLatencySeconds() const { return kWindowSeconds; }
+    // How far back the song actually started when it was recognised: the oldest
+    // song-like column in the window, plus the analysis window that column
+    // covers. Track uses this to back-date a capture so the first syllables
+    // aren't clipped off the front.
+    int getSongStartDelaySamples() const { return songStartDelaySamples; }
+    // Worst case of the above, for sizing the pre-roll ring.
+    float getMaxDecisionLatencySeconds() const { return kSongWindowSeconds + kAnalysisSeconds; }
 
     //==========================================================================
-    // Diagnostics / display (audio thread writes, UI reads; approximate reads
-    // are fine here - these only drive the spectrogram overlay and labels).
+    // Diagnostics / display (audio thread writes, UI reads; approximate reads are
+    // fine - they only drive overlays and labels).
+    float getRatio() const { return currentRatio; }
+    float getBirdDb() const { return currentBirdDb; }
     float getNoiseFloorDb() const { return noiseFloorDb; }
     float getGateDb() const { return activeGateDb; }
-    float getFrameDb() const { return currentFrameDb; }
-    float getRiseDb() const { return currentRiseDb; }
-    int   getOnsetsInWindow() const { return onsetsInWindow; }
-    int   getSyllablesThisBout() const { return syllablesThisBout; }
-    // Two whole-run totals that survive bouts ending, for offline analysis of a
-    // recording (see the History tab). getSyllablesThisBout() cannot be used for
-    // that - it resets to zero the moment a bout ends.
-    //
-    //   total    every onset committed since clear(), bout or not. The
-    //            biological readout: how much the bird sang in this clip.
-    //   maxBout  the largest single bout. THIS is the number Track's
-    //            minBoutSyllables gate compares against, so it is the one to
-    //            calibrate that control against - the two are not the same, and a
-    //            clip of scattered onsets can have a high total but a low maxBout.
-    int   getTotalSyllables() const { return totalSyllables; }
-    int   getMaxBoutSyllables() const { return maxBoutSyllables; }
-    float getDutyCycle() const { return currentDuty; }
-    float getLastIoiMs() const { return lastIoiMs; }
-
-    // Linear-amplitude equivalents, so SpectrogramComponent's existing
-    // envelope/threshold overlay works unchanged against this detector.
-    float getEnvelopeValue() const { return dbToLinear(currentFrameDb); }
-    float getEffectiveThreshold() const { return dbToLinear(activeGateDb); }
+    bool  isColumnSongLike() const { return columnSongLike; }
+    float getFraction() const { return currentFraction; }
+    // Total columns judged song (detector on) since clear(), in seconds.
+    double getSongSeconds() const { return (double)songColumns * getHopSeconds(); }
 
     void clear();
-    void reset() { clear(); }
 
 private:
     static constexpr float kSilenceDb = -120.0f;
 
-    // "no onset yet" sentinel. Deliberately NOT INT64_MIN: the refractory and
-    // bout-gap tests both evaluate (frameIndex - lastOnsetFrame), which would
-    // overflow - undefined behaviour - against INT64_MIN. This is far enough in
-    // the past to never compare as recent (2^40 frames is over a century at
-    // ~2.9 ms) while leaving the subtraction nowhere near the range limit.
-    static constexpr int64_t kNoOnset = -(1LL << 40);
-    static float dbToLinear(float db) noexcept
-    {
-        return db <= kSilenceDb ? 0.0f : std::pow(10.0f, db * 0.05f);
-    }
+    void computeColumn();
+    void updateBins();
 
-    void recomputeFrameCounts();
-    void processFrame(float meanSquare);
-    void commitOnset(int64_t frame);
-    void evaluateWindow();
-
-    // Second-order (biquad) filter in transposed direct form II - real-time safe.
-    struct Biquad
-    {
-        float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f;
-        float z1 = 0.0f, z2 = 0.0f;
-
-        inline float process(float x) noexcept
-        {
-            float y = b0 * x + z1;
-            z1 = b1 * x - a1 * y + z2;
-            z2 = b2 * x - a2 * y;
-            return y;
-        }
-
-        void reset() noexcept { z1 = 0.0f; z2 = 0.0f; }
-    };
-
-    void updateFilters();
-
-    //==========================================================================
-    // Fixed-size storage. Sized for the worst case at any supported sample rate
-    // (the hop scales with the sample rate, so frame counts stay put).
-    // The hop scales with the sample rate (see setSamplingRate), so these frame
-    // counts are the same at 44.1 kHz and 192 kHz - they only depend on the
-    // ~2.9 ms target frame.
-    static constexpr int kMaxWindowFrames = 512;   // kWindowSeconds is ~344 frames
-    static constexpr int kMaxTrailFrames = 64;     // kTrailSeconds is ~21 frames
-    static constexpr int kMaxOnsets = 64;          // refractory caps a 1 s window at ~34,
-                                                    // so an in-window onset can never be
-                                                    // overwritten before it is counted
+    // Fixed limits. kMaxSongColumns covers kSongWindowSeconds at kHopSeconds.
+    static constexpr int kMaxSongColumns = 128;
+    static constexpr int kMinFftOrder = 8;
+    static constexpr int kMaxFftOrder = 14;
 
     double samplingRate = 0.0;
     int hopSamples = 0;
-    float frameSeconds = kTargetFrameSeconds;
 
     // Parameters
+    float ratioThreshold = DEFAULT_RATIO_THRESHOLD;
+    float songFraction = SONG_MODE_FRACTION;
     float snrMarginDb = DEFAULT_SNR_MARGIN_DB;
-    int   minSyllables = DEFAULT_MIN_SYLLABLES;
-    float boutGapSeconds = DEFAULT_BOUT_GAP;
+    float birdLowHz = DEFAULT_BIRD_LOW;
+    float birdHighHz = DEFAULT_BIRD_HIGH;
+    float nonBirdCutoffHz = DEFAULT_NON_BIRD_CUTOFF;
 
-    // Derived frame counts
-    int windowFrames = 1;
-    int trailFrames = 1;
-    int refractoryFrames = 1;
-    int minSyllableFrames = 1;
-    int boutGapFrames = 1;
-    int noiseSubBlockFrames = 1;
+    // Analysis window and FFT
+    int windowLength = 0;
+    std::unique_ptr<juce::dsp::FFT> fft;
+    std::vector<float> window;      // periodic Hann
+    std::vector<float> fftData;     // 2 * windowLength, as juce::dsp::FFT wants
+    std::vector<float> ring;        // 2 * windowLength, written twice so the window is contiguous
+    int ringHead = 0;
+    int ringFilled = 0;
+    int sinceHop = 0;
+    double windowSum = 1.0;         // sum of the window, for power scaling
+    double enbw = 1.0;              // equivalent noise bandwidth in bins
+    int lowBin1 = 1, birdBin0 = 1, birdBin1 = 1;
 
-    // Band-pass
-    bool bandpassEnabled = true;
-    float lowCutHz = DEFAULT_LOW_CUT;
-    float highCutHz = DEFAULT_HIGH_CUT;
-    Biquad highPass, lowPass;
-
-    // Frame accumulator
-    double frameSumSquares = 0.0;
-    int frameSampleCount = 0;
-    int64_t frameIndex = 0;
-
-    // Trailing-minimum ring
-    float trailRing[kMaxTrailFrames] = {};
-    int trailPos = 0;
-    int trailFilled = 0;
-
-    // Noise floor (minimum tracker)
+    // Noise floor (minimum tracker on bird-band level)
     float subBlockMins[kNoiseSubBlocks] = {};
     int subBlockPos = 0;
     int subBlockFilled = 0;
     float subBlockMin = 0.0f;
-    int framesInSubBlock = 0;
+    int columnsInSubBlock = 0;
+    int noiseSubBlockColumns = 1;
     float noiseFloorDb = kSilenceDb;
     bool noiseFloorSeeded = false;
 
-    // Above-gate ring, for the duty cycle over the window
-    uint8_t aboveRing[kMaxWindowFrames] = {};
-    int abovePos = 0;
-    int aboveFilled = 0;
-    int aboveCount = 0;
+    // Box kernel over the last songWindowColumns
+    uint8_t songLikeRing[kMaxSongColumns] = {};
+    int songLikePos = 0;
+    int songLikeCount = 0;
+    int songWindowColumns = 1;
 
-    // Onset ring (absolute frame indices)
-    int64_t onsetRing[kMaxOnsets] = {};
-    int onsetPos = 0;
-    int onsetCount = 0;
-    int64_t lastOnsetFrame = kNoOnset;
-
-    // Pending onset: an onset is only committed once it has SUSTAINED above the
-    // gate for kMinSyllableSeconds. A streaming detector can't look forward, so
-    // the candidate is held and confirmed retroactively - which is also why a
-    // burst of beak clicks no longer registers as a run of syllables.
-    bool onsetPending = false;
-    int64_t pendingFrame = 0;
-    int pendingAboveFrames = 0;
-    bool riseArmed = true;
-
-    // Bout state
-    bool boutActive = false;
-    float latchedGateDb = 0.0f;
-    float activeGateDb = 0.0f;
-    int64_t boutStartFrame = 0;
-    int boutStartDelaySamples = 0;
-    int syllablesThisBout = 0;
-    int totalSyllables = 0;
-    int maxBoutSyllables = 0;
+    bool songActive = false;
+    int songStartDelaySamples = 0;
+    int64_t songColumns = 0;
 
     // Diagnostics
-    float currentFrameDb = kSilenceDb;
-    float currentRiseDb = 0.0f;
-    int   onsetsInWindow = 0;
-    float currentDuty = 0.0f;
-    float lastIoiMs = 0.0f;
+    float currentRatio = 0.0f;
+    float currentBirdDb = kSilenceDb;
+    float activeGateDb = 0.0f;
+    bool columnSongLike = false;
+    float currentFraction = 0.0f;
 
     std::atomic<bool> detected{ false };
 

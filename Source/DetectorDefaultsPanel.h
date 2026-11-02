@@ -7,8 +7,8 @@
     Standalone panel of the same detector-tuning controls each Track exposes,
     used as a shared template: new tracks are seeded from it, and "Apply to
     All Tracks" pushes it into every existing track at once. Exists because
-    most boxes converge on similar settings (adaptive noise-floor tracking
-    already does most of the per-box normalization), so re-tuning each track
+    most boxes converge on similar settings (the noise floor is tracked per
+    box, and the spectral test is level-independent), so re-tuning each track
     by hand is usually unnecessary repetition.
 
   ==============================================================================
@@ -16,20 +16,58 @@
 
 #pragma once
 #include <JuceHeader.h>
-#include "SoundDetector.h"
+#include "SongDetector.h"
 
 class DetectorDefaultsPanel : public juce::Component
 {
 public:
+    // Everything that decides what a box records. Track takes and returns the
+    // whole set, so seeding, Apply-to-All and persistence all move it as one.
     struct Values
     {
-        float threshold = 0.1f;
-        float preRoll = 0.5f;
-        float detectionWindow = SoundDetector::DEFAULT_DETECTION_WINDOW;
-        int crossingsThreshold = SoundDetector::DEFAULT_CROSSINGS_THRESHOLD;
-        float confirmDuration = 0.25f;
-        float silenceDuration = 0.3f;
-        bool adaptive = true;
+        CaptureMode captureMode = CaptureMode::Song;
+        float ratioThreshold = SongDetector::DEFAULT_RATIO_THRESHOLD;
+        float snrMargin = SongDetector::DEFAULT_SNR_MARGIN_DB;
+        float minSongSeconds = SongDetector::SONG_MODE_MIN_SONG_SECONDS;
+        // Intro notes run up to ~1 s ahead of the first motif and sit too low in
+        // frequency to count as song-like, so the pre-roll has to cover them.
+        float preRoll = DEFAULT_PRE_ROLL;
+        float postRoll = 2.0f;
+
+        static constexpr float DEFAULT_PRE_ROLL = 1.5f;
+        static constexpr float MAX_PRE_ROLL = 3.0f;
+
+        void writeTo(juce::XmlElement& e) const
+        {
+            e.setAttribute("captureMode", (int)captureMode);
+            e.setAttribute("ratioThreshold", ratioThreshold);
+            e.setAttribute("snrMargin", snrMargin);
+            e.setAttribute("minSongSeconds", minSongSeconds);
+            e.setAttribute("preRoll", preRoll);
+            e.setAttribute("postRoll", postRoll);
+        }
+
+        // Settings saved before the spectral detector have none of these
+        // attributes; they load as the defaults. The old onset detector's
+        // snrMargin is deliberately not reused - it measured something else -
+        // and its pre-roll is raised to at least the new default, because the
+        // old detector silently added up to a second of back-dating on top.
+        static Values readFrom(const juce::XmlElement& e)
+        {
+            Values v;
+            const bool current = e.hasAttribute("captureMode");
+            v.captureMode = e.getIntAttribute("captureMode", (int)CaptureMode::Song) == (int)CaptureMode::SongAndCalls
+                                ? CaptureMode::SongAndCalls : CaptureMode::Song;
+            v.ratioThreshold = (float)e.getDoubleAttribute("ratioThreshold", SongDetector::DEFAULT_RATIO_THRESHOLD);
+            v.snrMargin = current ? (float)e.getDoubleAttribute("snrMargin", SongDetector::DEFAULT_SNR_MARGIN_DB)
+                                  : SongDetector::DEFAULT_SNR_MARGIN_DB;
+            v.minSongSeconds = (float)e.getDoubleAttribute("minSongSeconds", SongDetector::defaultMinSongSecondsFor(v.captureMode));
+            v.preRoll = (float)e.getDoubleAttribute("preRoll", DEFAULT_PRE_ROLL);
+            if (!current)
+                v.preRoll = juce::jmax(v.preRoll, DEFAULT_PRE_ROLL);
+            v.postRoll = (float)e.getDoubleAttribute("postRoll", 2.0);
+            return v;
+        }
     };
 
     DetectorDefaultsPanel()
@@ -42,69 +80,73 @@ public:
         infoLabel.setJustificationType(juce::Justification::topLeft);
         infoLabel.setMinimumHorizontalScale(1.0f);
 
-        addAndMakeVisible(thresholdLabel);
-        addAndMakeVisible(thresholdSlider);
-        thresholdSlider.setRange(0.0, 1.0, 0.01);
-        thresholdSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 60, 20);
+        addAndMakeVisible(captureModeLabel);
+        addAndMakeVisible(captureModeSelector);
+        captureModeSelector.addItem("Song", (int)CaptureMode::Song);
+        captureModeSelector.addItem("Song + calls", (int)CaptureMode::SongAndCalls);
+        captureModeSelector.onChange = [this]()
+        {
+            // Switching mode resets min song to that mode's default - the two
+            // modes' sensible values are a factor of four apart.
+            minSongSlider.setValue(SongDetector::defaultMinSongSecondsFor(getMode()), juce::dontSendNotification);
+        };
+
+        addAndMakeVisible(ratioLabel);
+        addAndMakeVisible(ratioSlider);
+        ratioSlider.setRange(SongDetector::MIN_RATIO_THRESHOLD, SongDetector::MAX_RATIO_THRESHOLD, 0.1);
+        ratioSlider.setSkewFactorFromMidPoint(2.0);
+        ratioSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 60, 20);
+
+        addAndMakeVisible(snrMarginLabel);
+        addAndMakeVisible(snrMarginSlider);
+        snrMarginSlider.setRange(SongDetector::MIN_SNR_MARGIN_DB, SongDetector::MAX_SNR_MARGIN_DB, 1.0);
+        snrMarginSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 60, 20);
+        snrMarginSlider.setTextValueSuffix(" dB");
+
+        addAndMakeVisible(minSongLabel);
+        addAndMakeVisible(minSongSlider);
+        minSongSlider.setRange(0.0, 5.0, 0.05);
+        minSongSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 60, 20);
+        minSongSlider.setTextValueSuffix(" s");
 
         addAndMakeVisible(preRollLabel);
         addAndMakeVisible(preRollSlider);
-        preRollSlider.setRange(0.1, 2.0, 0.1);
+        preRollSlider.setRange(0.1, Values::MAX_PRE_ROLL, 0.1);
         preRollSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 60, 20);
         preRollSlider.setTextValueSuffix(" s");
 
-        addAndMakeVisible(detectionWindowLabel);
-        addAndMakeVisible(detectionWindowSlider);
-        detectionWindowSlider.setRange(0.05, 0.5, 0.01);
-        detectionWindowSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 60, 20);
-        detectionWindowSlider.setTextValueSuffix(" s");
-
-        addAndMakeVisible(crossingsLabel);
-        addAndMakeVisible(crossingsSlider);
-        crossingsSlider.setRange(1, 10, 1);
-        crossingsSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 60, 20);
-
-        addAndMakeVisible(confirmLabel);
-        addAndMakeVisible(confirmSlider);
-        confirmSlider.setRange(0.0, 1.0, 0.05);
-        confirmSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 60, 20);
-        confirmSlider.setTextValueSuffix(" s");
-
-        addAndMakeVisible(silenceLabel);
-        addAndMakeVisible(silenceSlider);
-        silenceSlider.setRange(0.1, 3.0, 0.1);
-        silenceSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 60, 20);
-        silenceSlider.setTextValueSuffix(" s");
-
-        addAndMakeVisible(adaptiveButton);
-        adaptiveButton.setTooltip("Trigger relative to the running background noise floor");
+        addAndMakeVisible(postRollLabel);
+        addAndMakeVisible(postRollSlider);
+        postRollSlider.setRange(0.2, 5.0, 0.1);
+        postRollSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 60, 20);
+        postRollSlider.setTextValueSuffix(" s");
 
         addAndMakeVisible(applyButton);
         applyButton.onClick = [this]() { if (onApply) onApply(getValues()); };
+
+        setValues({});
     }
 
     Values getValues() const
     {
         Values v;
-        v.threshold = (float)thresholdSlider.getValue();
+        v.captureMode = getMode();
+        v.ratioThreshold = (float)ratioSlider.getValue();
+        v.snrMargin = (float)snrMarginSlider.getValue();
+        v.minSongSeconds = (float)minSongSlider.getValue();
         v.preRoll = (float)preRollSlider.getValue();
-        v.detectionWindow = (float)detectionWindowSlider.getValue();
-        v.crossingsThreshold = (int)crossingsSlider.getValue();
-        v.confirmDuration = (float)confirmSlider.getValue();
-        v.silenceDuration = (float)silenceSlider.getValue();
-        v.adaptive = adaptiveButton.getToggleState();
+        v.postRoll = (float)postRollSlider.getValue();
         return v;
     }
 
     void setValues(const Values& v)
     {
-        thresholdSlider.setValue(v.threshold, juce::dontSendNotification);
+        captureModeSelector.setSelectedId((int)v.captureMode, juce::dontSendNotification);
+        ratioSlider.setValue(v.ratioThreshold, juce::dontSendNotification);
+        snrMarginSlider.setValue(v.snrMargin, juce::dontSendNotification);
+        minSongSlider.setValue(v.minSongSeconds, juce::dontSendNotification);
         preRollSlider.setValue(v.preRoll, juce::dontSendNotification);
-        detectionWindowSlider.setValue(v.detectionWindow, juce::dontSendNotification);
-        crossingsSlider.setValue(v.crossingsThreshold, juce::dontSendNotification);
-        confirmSlider.setValue(v.confirmDuration, juce::dontSendNotification);
-        silenceSlider.setValue(v.silenceDuration, juce::dontSendNotification);
-        adaptiveButton.setToggleState(v.adaptive, juce::dontSendNotification);
+        postRollSlider.setValue(v.postRoll, juce::dontSendNotification);
     }
 
     // Called with the current slider values when "Apply to All Tracks" is clicked.
@@ -120,52 +162,54 @@ public:
         auto row = [&]() { auto r = bounds.removeFromTop(26); bounds.removeFromTop(6); return r; };
 
         auto r1 = row();
-        thresholdLabel.setBounds(r1.removeFromLeft(110));
-        thresholdSlider.setBounds(r1);
+        captureModeLabel.setBounds(r1.removeFromLeft(110));
+        captureModeSelector.setBounds(r1.removeFromLeft(160));
 
         auto r2 = row();
-        preRollLabel.setBounds(r2.removeFromLeft(110));
-        preRollSlider.setBounds(r2);
+        ratioLabel.setBounds(r2.removeFromLeft(110));
+        ratioSlider.setBounds(r2);
 
         auto r3 = row();
-        detectionWindowLabel.setBounds(r3.removeFromLeft(110));
-        detectionWindowSlider.setBounds(r3);
+        snrMarginLabel.setBounds(r3.removeFromLeft(110));
+        snrMarginSlider.setBounds(r3);
 
         auto r4 = row();
-        crossingsLabel.setBounds(r4.removeFromLeft(110));
-        crossingsSlider.setBounds(r4);
+        minSongLabel.setBounds(r4.removeFromLeft(110));
+        minSongSlider.setBounds(r4);
 
         auto r5 = row();
-        confirmLabel.setBounds(r5.removeFromLeft(110));
-        confirmSlider.setBounds(r5);
+        preRollLabel.setBounds(r5.removeFromLeft(110));
+        preRollSlider.setBounds(r5);
 
         auto r6 = row();
-        silenceLabel.setBounds(r6.removeFromLeft(110));
-        silenceSlider.setBounds(r6);
-
-        auto r7 = row();
-        adaptiveButton.setBounds(r7);
+        postRollLabel.setBounds(r6.removeFromLeft(110));
+        postRollSlider.setBounds(r6);
 
         bounds.removeFromTop(10);
         applyButton.setBounds(bounds.removeFromTop(30).removeFromLeft(180));
     }
 
 private:
+    CaptureMode getMode() const
+    {
+        return captureModeSelector.getSelectedId() == (int)CaptureMode::SongAndCalls ? CaptureMode::SongAndCalls
+                                                                                      : CaptureMode::Song;
+    }
+
     juce::Label infoLabel;
 
-    juce::Label thresholdLabel{ {}, "Threshold:" };
-    juce::Slider thresholdSlider;
+    juce::Label captureModeLabel{ {}, "Capture:" };
+    juce::ComboBox captureModeSelector;
+    juce::Label ratioLabel{ {}, "Bird ratio:" };
+    juce::Slider ratioSlider;
+    juce::Label snrMarginLabel{ {}, "Level margin:" };
+    juce::Slider snrMarginSlider;
+    juce::Label minSongLabel{ {}, "Min song:" };
+    juce::Slider minSongSlider;
     juce::Label preRollLabel{ {}, "Pre-roll:" };
     juce::Slider preRollSlider;
-    juce::Label detectionWindowLabel{ {}, "Det. Window:" };
-    juce::Slider detectionWindowSlider;
-    juce::Label crossingsLabel{ {}, "Crossings:" };
-    juce::Slider crossingsSlider;
-    juce::Label confirmLabel{ {}, "Confirm:" };
-    juce::Slider confirmSlider;
-    juce::Label silenceLabel{ {}, "Silence:" };
-    juce::Slider silenceSlider;
-    juce::ToggleButton adaptiveButton{ "Adaptive thr." };
+    juce::Label postRollLabel{ {}, "Post-roll:" };
+    juce::Slider postRollSlider;
 
     juce::TextButton applyButton{ "Apply to All Tracks" };
 

@@ -204,10 +204,10 @@ public:
 		return amplitudeThreshold.load(std::memory_order_relaxed);
 	}
 
-	// Detector state: 0 = idle/waiting, 1 = candidate (detector fired, not yet
-	// confirmed), 2 = confirmed/recording. Call once per audio block from
-	// Track (any thread - lock-free) with the SoundDetector's own live envelope
-	// and effective (adaptive) threshold, so the scrolling display can show
+	// Detector state: 0 = idle/waiting, 1 = recording but short of min song so
+	// far, 2 = recording and will be kept. Call once per audio block from Track
+	// (any thread - lock-free) with the detector's live song fraction and the
+	// threshold it has to clear (both 0-1), so the scrolling display can show
 	// exactly what the detector is seeing, not just the raw waveform.
 	void updateDetectorState(float envelopeValue, float effectiveThreshold, int state) noexcept
 	{

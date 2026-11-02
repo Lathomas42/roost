@@ -4,9 +4,6 @@
               addUsingNamespaceToJuceHeader="0" jucerFormatVersion="1">
   <MAINGROUP id="ACJJ8y" name="Roost">
     <GROUP id="{D3A7D7C8-50DD-42CB-6731-31E9E9252FD2}" name="Source">
-      <FILE id="Q1FcQt" name="SoundDetector.cpp" compile="1" resource="0"
-            file="Source/SoundDetector.cpp"/>
-      <FILE id="zRm58v" name="SoundDetector.h" compile="0" resource="0" file="Source/SoundDetector.h"/>
       <FILE id="Sd9Qm2" name="SongDetector.cpp" compile="1" resource="0"
             file="Source/SongDetector.cpp"/>
       <FILE id="Sd9Qm3" name="SongDetector.h" compile="0" resource="0" file="Source/SongDetector.h"/>
@@ -35,28 +32,32 @@
       <FILE id="xU2bKe" name="HistoryComponent.cpp" compile="1" resource="0"
             file="Source/HistoryComponent.cpp"/>
     </GROUP>
+    <GROUP id="{6E1F4B2A-9C3D-4A71-B5E8-2D7C0F9A1B34}" name="Resources">
+      <FILE id="Ri7cPn" name="RoostIcon.png" compile="0" resource="0" file="Resources/RoostIcon.png"/>
+      <FILE id="Ri7cSv" name="RoostIcon.svg" compile="0" resource="0" file="Resources/RoostIcon.svg"/>
+    </GROUP>
   </MAINGROUP>
   <MODULES>
-    <MODULE id="juce_audio_basics" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
-    <MODULE id="juce_audio_devices" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
-    <MODULE id="juce_audio_formats" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
-    <MODULE id="juce_audio_processors" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
+    <MODULE id="juce_audio_basics" showAllCode="1" useLocalCopy="0" useGlobalPath="1"/>
+    <MODULE id="juce_audio_devices" showAllCode="1" useLocalCopy="0" useGlobalPath="1"/>
+    <MODULE id="juce_audio_formats" showAllCode="1" useLocalCopy="0" useGlobalPath="1"/>
+    <MODULE id="juce_audio_processors" showAllCode="1" useLocalCopy="0" useGlobalPath="1"/>
     <MODULE id="juce_audio_processors_headless" showAllCode="1" useLocalCopy="0"
-            useGlobalPath="0"/>
-    <MODULE id="juce_audio_utils" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
-    <MODULE id="juce_core" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
-    <MODULE id="juce_data_structures" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
-    <MODULE id="juce_dsp" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
-    <MODULE id="juce_events" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
-    <MODULE id="juce_graphics" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
-    <MODULE id="juce_gui_basics" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
-    <MODULE id="juce_gui_extra" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
-    <MODULE id="juce_video" showAllCode="1" useLocalCopy="0" useGlobalPath="0"/>
+            useGlobalPath="1"/>
+    <MODULE id="juce_audio_utils" showAllCode="1" useLocalCopy="0" useGlobalPath="1"/>
+    <MODULE id="juce_core" showAllCode="1" useLocalCopy="0" useGlobalPath="1"/>
+    <MODULE id="juce_data_structures" showAllCode="1" useLocalCopy="0" useGlobalPath="1"/>
+    <MODULE id="juce_dsp" showAllCode="1" useLocalCopy="0" useGlobalPath="1"/>
+    <MODULE id="juce_events" showAllCode="1" useLocalCopy="0" useGlobalPath="1"/>
+    <MODULE id="juce_graphics" showAllCode="1" useLocalCopy="0" useGlobalPath="1"/>
+    <MODULE id="juce_gui_basics" showAllCode="1" useLocalCopy="0" useGlobalPath="1"/>
+    <MODULE id="juce_gui_extra" showAllCode="1" useLocalCopy="0" useGlobalPath="1"/>
+    <MODULE id="juce_video" showAllCode="1" useLocalCopy="0" useGlobalPath="1"/>
   </MODULES>
   <JUCEOPTIONS JUCE_STRICT_REFCOUNTEDPOINTER="1" JUCE_ASIO="1" JUCE_WASAPI="1"
                JUCE_DIRECTSOUND="1"/>
   <EXPORTFORMATS>
-    <LINUX_MAKE targetFolder="Builds/LinuxMakefile">
+    <LINUX_MAKE targetFolder="Builds/LinuxMakefile" bigIcon="Ri7cPn" smallIcon="Ri7cPn">
       <CONFIGURATIONS>
         <CONFIGURATION isDebug="1" name="Debug" targetName="Roost"/>
         <CONFIGURATION isDebug="0" name="Release" targetName="Roost"/>
@@ -78,7 +79,7 @@
         <MODULEPATH id="juce_audio_processors_headless" path="C:/Users/Latho/Documents/github/JUCE/modules"/>
       </MODULEPATHS>
     </LINUX_MAKE>
-    <VS2026 targetFolder="Builds/VisualStudio2026">
+    <VS2026 targetFolder="Builds/VisualStudio2026" bigIcon="Ri7cPn" smallIcon="Ri7cPn">
       <CONFIGURATIONS>
         <CONFIGURATION isDebug="1" name="Debug" targetName="Roost"/>
         <CONFIGURATION isDebug="0" name="Release" targetName="Roost"/>

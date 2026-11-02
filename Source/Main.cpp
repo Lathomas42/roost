@@ -24,9 +24,21 @@ public:
     //==============================================================================
     void initialise (const juce::String& commandLine) override
     {
-        // This method is where you should put your application's initialisation code..
+        // A config file on the command line opens instead of the default settings,
+        // so each audio device can have its own shortcut:
+        //     Roost.exe "D:\Configs\MOTU.roost"
+        juce::File config;
+        for (auto& arg : juce::StringArray::fromTokens (commandLine, true))
+        {
+            auto f = juce::File::getCurrentWorkingDirectory().getChildFile (arg.unquoted());
+            if (f.existsAsFile())
+            {
+                config = f;
+                break;
+            }
+        }
 
-        mainWindow.reset (new MainWindow (getApplicationName()));
+        mainWindow.reset (new MainWindow (getApplicationName(), config));
     }
 
     void shutdown() override
@@ -59,7 +71,7 @@ public:
     class MainWindow    : public juce::DocumentWindow
     {
     public:
-        MainWindow (juce::String name)
+        MainWindow (juce::String name, const juce::File& config)
             : DocumentWindow (name,
                               juce::Desktop::getInstance().getDefaultLookAndFeel()
                                                           .findColour (juce::ResizableWindow::backgroundColourId),
@@ -68,7 +80,16 @@ public:
             setUsingNativeTitleBar (true);
 
             auto* tabs = new juce::TabbedComponent (juce::TabbedButtonBar::TabsAtTop);
-            auto* liveComponent = new MainComponent();
+            auto* liveComponent = new MainComponent (config);
+
+            // "Roost - <config>" so two windows on two devices can be told apart.
+            auto updateTitle = [this, liveComponent, name]
+            {
+                auto configName = liveComponent->getConfigName();
+                setName (configName.isEmpty() ? name : name + " - " + configName);
+            };
+            liveComponent->onConfigChanged = updateTitle;
+            updateTitle();
             auto backgroundColour = getLookAndFeel().findColour (juce::ResizableWindow::backgroundColourId);
 
             // MainComponent's own setSize() (in its constructor) no longer determines
