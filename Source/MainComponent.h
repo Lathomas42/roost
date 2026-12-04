@@ -61,6 +61,11 @@ public:
 private:
 	void addTrack();
 	void removeTrack(Track* track);
+	void wireTrack(Track* track);          // owner callbacks for a new track
+	// Rebuild every track's Trigger menu and point each follower at its leader
+	// (by name). Run after any add, remove, rename or trigger change.
+	void refreshTriggers();
+	void detachFollowersFrom(Track* track); // before deleting `track`
 	void showAudioSettings();
 	void showDetectorDefaults();
 	void showRecordingFolderDialog();

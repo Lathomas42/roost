@@ -67,6 +67,28 @@ public:
     DetectorSettings getDetectorSettings() const;
     void setDetectorSettings(const DetectorSettings& s);
 
+    //==========================================================================
+    // Trigger source: this track's own detector (empty name), or another track
+    // it follows. A follower records whenever its leader records - same start,
+    // pre-roll included, same end - and keeps or discards its file with the
+    // leader's verdict, e.g. an accelerometer channel following the mic.
+    // Both have to be armed. Followers can themselves be followed.
+    juce::String getTriggerSource() const { return triggerSource; }
+    void setTriggerSource(const juce::String& leaderName);   // message thread
+    bool isFollowing() const { return triggerSource.isNotEmpty(); }
+
+    // The leader resolved from getTriggerSource() by the owner (MainComponent),
+    // or nullptr. Takes recordingLock, so once it returns the audio thread no
+    // longer reads the old leader - call with nullptr before deleting a leader.
+    void setLeader(Track* newLeader);
+    Track* getLeader() const { return leader.load(); }
+
+    // Names offered in the Trigger menu (the other tracks), refreshed by the owner.
+    void setTriggerChoices(const juce::StringArray& otherTrackNames);
+
+    std::function<void()> onTriggerSourceChanged;              // owner re-resolves leaders
+    std::function<void(const juce::String& oldName)> onNameChanged;  // owner renames followers' source
+
     void audioDataReceived(int channelNum, const float* samples, int numSamples) override;
     void microphoneStarted(double sampleRate, int blockSize) override;
     void microphoneStopped() override;
@@ -92,6 +114,22 @@ private:
     void finishCapture(bool keep, double durationSeconds, double songSeconds, double preRollSeconds,
                        bool incomplete);
     CaptureMode getCaptureMode() const;
+    void updateTriggerUi();   // enable/disable detector controls, summary, menu selection
+
+    // Audio thread, under recordingLock. followDetector/followLeader/loseLeader
+    // decide when a capture starts and ends; the rest is shared by all three.
+    struct CaptureEnd
+    {
+        bool keep = false, incomplete = false;
+        double duration = 0.0, song = 0.0, pre = 0.0;
+    };
+    void followDetector(const float* samples, int numSamples);
+    void followLeader(Track& lead, const float* samples, int numSamples);
+    void loseLeader(const float* samples, int numSamples);
+    void beginCapture(int wantSamples, int songSoFarSamples);  // snapshot pre-roll, open file
+    void writeCaptureBlock(const float* samples, int numSamples);
+    CaptureEnd endCapture(bool keep, double songSeconds);      // also tells followers
+    void postFinish(const CaptureEnd& e);                      // finishCapture on the message thread
 
     Microphone& microphone;
     int channelNumber;
@@ -114,6 +152,10 @@ private:
     juce::Label statusLabel{ {}, "Ready" };
     juce::Label capturesLabel{ {}, "Saved: 0" };
 
+    juce::Label triggerLabel{ {}, "Trigger:" };
+    juce::ComboBox triggerSelector;   // id 1 = own detector, then one item per other track
+    juce::String triggerSource;       // leader's track name, empty = own detector
+
     juce::Label captureModeLabel{ {}, "Capture:" };
     juce::ComboBox captureModeSelector;
     juce::Label ratioLabel{ {}, "Bird ratio:" };
@@ -131,7 +173,7 @@ private:
     bool settingsExpanded = false;
     juce::TextButton settingsToggleButton{ "Show Settings" };
     juce::Label settingsSummaryLabel;  // one-line summary shown in place of the sliders when collapsed
-    static constexpr int expandedHeight = 300;
+    static constexpr int expandedHeight = 330;   // three settings rows
     static constexpr int collapsedHeight = 200;
 
     LevelMeter levelMeter;
@@ -173,6 +215,19 @@ private:
     // the message thread got to it never opens a file - and can't replace the
     // writer of a manual recording started in between.
     std::atomic<int> captureGeneration{ 0 };
+
+    // Following. leader is read by this track's audio callback; the published*
+    // values are written by this track's audio callback and read by its
+    // followers' (all on the device thread, one block apart at most).
+    std::atomic<Track*> leader{ nullptr };
+    int followedCaptureId = 0;                       // leader capture being mirrored
+    std::atomic<int> publishedCaptureId{ 0 };        // bumped when a capture starts
+    std::atomic<bool> publishedCapturing{ false };
+    std::atomic<int> publishedSnapshotSamples{ 0 };  // history the current capture began with
+    std::atomic<int> publishedPreRollSamples{ 0 };   // of which before the trigger
+    std::atomic<int> publishedEndedId{ 0 };          // = publishedCaptureId once that capture ends
+    std::atomic<bool> publishedEndedKept{ false };
+    std::atomic<float> publishedEndedSongSeconds{ 0.0f };
 
     // Message thread: the file the current capture is writing, so finishCapture
     // can delete it, and when its first sample was recorded.

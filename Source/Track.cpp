@@ -25,7 +25,13 @@ Track::Track(Microphone& mic, int channelNum)
 	addAndMakeVisible(trackNameEditor);
 	trackNameEditor.setText(trackName);
 	trackNameEditor.setJustification(juce::Justification::centred);
-	trackNameEditor.onTextChange = [this]() { trackName = trackNameEditor.getText(); };
+	trackNameEditor.onTextChange = [this]()
+	{
+		const auto oldName = trackName;
+		trackName = trackNameEditor.getText();
+		if (onNameChanged)
+			onNameChanged(oldName);   // so tracks following this one follow the new name
+	};
 
 	addAndMakeVisible(channelLabel);
 
@@ -57,6 +63,20 @@ Track::Track(Microphone& mic, int channelNum)
 	// Every control funnels through applyDetectorSettings(), which takes
 	// recordingLock - the audio thread reads the detector mid-block.
 	auto onSettingChanged = [this]() { applyDetectorSettings(); };
+
+	addAndMakeVisible(triggerLabel);
+
+	addAndMakeVisible(triggerSelector);
+	triggerSelector.addItem("Own detector", 1);
+	triggerSelector.setSelectedId(1, juce::dontSendNotification);
+	triggerSelector.setTooltip("Own detector: this track records when it hears song.\n"
+	                           "A track name: this track records whenever that track records - same "
+	                           "start and end - and keeps or discards its file with it (e.g. an "
+	                           "accelerometer channel following its mic). Arm both.");
+	triggerSelector.onChange = [this]()
+	{
+		setTriggerSource(triggerSelector.getSelectedId() == 1 ? juce::String() : triggerSelector.getText());
+	};
 
 	addAndMakeVisible(captureModeLabel);
 
@@ -210,6 +230,11 @@ void Track::resized()
 
 	if (settingsExpanded)
 	{
+		auto triggerRow = bounds.removeFromTop(25);
+		triggerLabel.setBounds(triggerRow.removeFromLeft(60));
+		triggerSelector.setBounds(triggerRow.removeFromLeft(200));
+
+		bounds.removeFromTop(5);
 		auto detectorRow = bounds.removeFromTop(25);
 		captureModeLabel.setBounds(detectorRow.removeFromLeft(60));
 		captureModeSelector.setBounds(detectorRow.removeFromLeft(120));
@@ -302,6 +327,87 @@ void Track::setDetectorSettings(const DetectorSettings& s)
     applyDetectorSettings();
 }
 
+void Track::setTriggerSource(const juce::String& leaderName)
+{
+    // A track can't follow itself.
+    triggerSource = leaderName == trackName ? juce::String() : leaderName;
+    updateTriggerUi();
+
+    if (onTriggerSourceChanged)
+        onTriggerSourceChanged();   // the owner resolves the name and calls setLeader()
+}
+
+void Track::setLeader(Track* newLeader)
+{
+    bool endedCapture = false;
+    CaptureEnd ended;
+    {
+        // Holding the lock means the audio callback isn't mid-way through
+        // reading the old leader, so the caller may delete it once this returns.
+        juce::ScopedLock lock(recordingLock);
+        if (leader.load() == newLeader)
+            return;
+
+        // A capture belongs to whatever started it; switching source ends it.
+        if (capturing)
+        {
+            ended = endCapture(true, captureSongSamples / juce::jmax(1.0, currentSampleRate));
+            endedCapture = true;
+        }
+        leader.store(newLeader, std::memory_order_release);
+        followedCaptureId = 0;   // join the new leader's capture if one is running
+    }
+
+    if (endedCapture)
+        finishCapture(ended.keep, ended.duration, ended.song, ended.pre, ended.incomplete);
+
+    updateSettingsSummary();
+    if (armed)
+        statusLabel.setText(isFollowing() ? "Armed - following " + triggerSource + "..." : "Armed - listening...",
+                            juce::dontSendNotification);
+}
+
+void Track::setTriggerChoices(const juce::StringArray& otherTrackNames)
+{
+    triggerSelector.clear(juce::dontSendNotification);
+    triggerSelector.addItem("Own detector", 1);
+
+    juce::StringArray names(otherTrackNames);
+    // Keep a source that isn't currently a track (removed, or not loaded yet)
+    // selectable rather than silently dropping the setting.
+    if (isFollowing() && !names.contains(triggerSource))
+        names.add(triggerSource);
+
+    for (int i = 0; i < names.size(); ++i)
+        triggerSelector.addItem(names[i], i + 2);
+
+    updateTriggerUi();
+}
+
+void Track::updateTriggerUi()
+{
+    int id = 1;
+    for (int i = 0; i < triggerSelector.getNumItems(); ++i)
+        if (isFollowing() && triggerSelector.getItemText(i) == triggerSource)
+            id = triggerSelector.getItemId(i);
+    if (isFollowing() && id == 1)
+    {
+        triggerSelector.addItem(triggerSource, triggerSelector.getNumItems() + 1);
+        id = triggerSelector.getNumItems();
+    }
+    triggerSelector.setSelectedId(id, juce::dontSendNotification);
+
+    // The detector's settings don't apply while following; pre/post-roll don't
+    // either, since start and end come from the leader.
+    const bool own = !isFollowing();
+    for (juce::Component* c : { (juce::Component*)&captureModeSelector, (juce::Component*)&ratioSlider,
+                                (juce::Component*)&snrMarginSlider, (juce::Component*)&minSongSlider,
+                                (juce::Component*)&preRollSlider, (juce::Component*)&postRollSlider })
+        c->setEnabled(own);
+
+    updateSettingsSummary();
+}
+
 void Track::applyDetectorSettings()
 {
     // The audio thread reads the detector and the pre-roll buffers mid-block,
@@ -320,13 +426,9 @@ void Track::applyDetectorSettings()
         minSongSamples = (int)(s.minSongSeconds * currentSampleRate);
     }
 
-    // Resizing the ring discards its history, so only when pre-roll actually
-    // changed - and never mid-capture, where the ordered buffer is in use.
-    if (s.preRoll != preRollDuration && !capturing)
-    {
-        preRollDuration = s.preRoll;
-        recreatePreRollBuffers();
-    }
+    // The ring is sized for the largest pre-roll (see recreatePreRollBuffers),
+    // so a new value applies to the next capture with no resize.
+    preRollDuration = s.preRoll;
 
     updateSettingsSummary();
 }
@@ -341,7 +443,12 @@ void Track::recreatePreRollBuffers()
     // ring holds that much on top of the pre-roll - the back-dating would
     // otherwise reach for audio already overwritten. Plus one block, because a
     // capture's snapshot includes the block it was detected in.
-    int preRollSamples = (int)(currentSampleRate * preRollDuration);
+    //
+    // Sized for the LARGEST pre-roll, not this track's: a follower copies its
+    // leader's snapshot length, whatever the leader's pre-roll is, and the
+    // pre-roll slider can then change without discarding history. ~4 s of
+    // mono float per track.
+    int preRollSamples = (int)(currentSampleRate * DetectorSettings::MAX_PRE_ROLL);
     int backdateSamples = (int)(currentSampleRate * songDetector.getMaxDecisionLatencySeconds());
     int bufferSize = preRollSamples + backdateSamples + juce::jmax(currentBlockSize, 512);
     preRollBuffer.setSize(1, bufferSize);
@@ -394,7 +501,8 @@ void Track::setSettingsExpanded(bool expanded)
     settingsExpanded = expanded;
     settingsToggleButton.setButtonText(expanded ? "Hide Settings" : "Show Settings");
 
-    for (juce::Component* c : { (juce::Component*)&captureModeLabel, (juce::Component*)&captureModeSelector,
+    for (juce::Component* c : { (juce::Component*)&triggerLabel, (juce::Component*)&triggerSelector,
+                                (juce::Component*)&captureModeLabel, (juce::Component*)&captureModeSelector,
                                 (juce::Component*)&ratioLabel, (juce::Component*)&ratioSlider,
                                 (juce::Component*)&snrMarginLabel, (juce::Component*)&snrMarginSlider,
                                 (juce::Component*)&minSongLabel, (juce::Component*)&minSongSlider,
@@ -413,6 +521,16 @@ void Track::updateSettingsSummary()
 {
     const auto s = getDetectorSettings();
     juce::String summary;
+
+    if (isFollowing())
+    {
+        // The detector settings don't apply while following - only the leader's do.
+        summary << "Follows " << triggerSource << (getLeader() == nullptr ? " (no such track)" : "")
+                << "  |  recording starts, ends and is kept with it";
+        settingsSummaryLabel.setText(summary, juce::dontSendNotification);
+        return;
+    }
+
     summary << (s.captureMode == CaptureMode::Song ? "Song" : "Song + calls")
             << "  |  Bird ratio " << juce::String(s.ratioThreshold, 1)
             << "  |  Margin " << juce::String(s.snrMargin, 0) << " dB"
@@ -446,12 +564,15 @@ void Track::finishCapture(bool keep, double durationSeconds, double songSeconds,
             if (isNew)
                 out << "file,start,duration_s,song_s,pre_roll_s,mode,bird_ratio,level_margin_db\n";
             const auto s = getDetectorSettings();
+            // A follower's song_s is its leader's, and its mode names the leader.
+            const juce::String mode = isFollowing() ? "follows " + triggerSource
+                                    : (s.captureMode == CaptureMode::Song ? "song" : "song+calls");
             out << file.getRelativePathFrom(dayFolder).replaceCharacter('\\', '/') << ','
                 << captureStartTime.formatted("%Y-%m-%d %H:%M:%S")
                 << juce::String::formatted(".%03d", captureStartTime.getMilliseconds()) << ','
                 << juce::String(durationSeconds, 3) << ',' << juce::String(songSeconds, 3) << ','
                 << juce::String(preRollSeconds, 3) << ','
-                << (s.captureMode == CaptureMode::Song ? "song" : "song+calls") << ','
+                << mode << ','
                 << juce::String(s.ratioThreshold, 2) << ',' << juce::String(s.snrMargin, 1) << '\n';
         }
         else
@@ -473,7 +594,8 @@ void Track::finishCapture(bool keep, double durationSeconds, double songSeconds,
             file.deleteFile();
 
         const juce::String why = incomplete || (keep && !file.existsAsFile()) ? "file could not be written"
-                                                                              : "under min song";
+                                 : isFollowing() ? triggerSource + " discarded its capture"
+                                                 : "under min song";
         statusLabel.setText("Discarded " + juce::String(songSeconds, 2) + "s of song (" + why + ")  -  listening...",
                             juce::dontSendNotification);
         if (incomplete)
@@ -484,8 +606,6 @@ void Track::finishCapture(bool keep, double durationSeconds, double songSeconds,
                           + "  (last " + t.formatted("%H:%M:%S") + ")",
                           juce::dontSendNotification);
 
-    // A pre-roll change made mid-capture was deferred (see applyDetectorSettings).
-    applyDetectorSettings();
 }
 
 void Track::toggleRecording()
@@ -553,8 +673,8 @@ void Track::setArmed(bool shouldArm)
     if (shouldArm && recording)
         toggleRecording(); // finish the manual recording first - they share the writer
 
-    bool endedCapture = false, keep = false, incomplete = false;
-    double duration = 0.0, song = 0.0, pre = 0.0;
+    bool endedCapture = false;
+    CaptureEnd ended;
 
     {
         juce::ScopedLock lock(recordingLock);
@@ -574,29 +694,27 @@ void Track::setArmed(bool shouldArm)
         else if (capturing)
         {
             // Disarming mid-capture keeps what was recorded if it qualifies, the
-            // same as if the post-roll had run out.
-            capturing = false;
-            ++captureGeneration;
+            // same as if the post-roll had run out. A follower has no verdict of
+            // its own yet, so it keeps what it has.
+            ended = endCapture(isFollowing() || captureSongSamples >= minSongSamples,
+                               captureSongSamples / currentSampleRate);
             endedCapture = true;
-            keep = captureSongSamples >= minSongSamples;
-            incomplete = preRollPending;
-            duration = captureSamples / currentSampleRate;
-            song = captureSongSamples / currentSampleRate;
-            pre = capturePreRollSamples / currentSampleRate;
-            preRollPending = false;
-            preRollPendingSamples = 0;
         }
     }
 
+    // Synchronously, not via callAsync: toggleRecording() disarms and then opens
+    // its own writer, which a late finishCapture would close.
     if (endedCapture)
-        finishCapture(keep, duration, song, pre, incomplete);
+        finishCapture(ended.keep, ended.duration, ended.song, ended.pre, ended.incomplete);
 
     // UI (called on the message thread)
     armButton.setToggleState(armed, juce::dontSendNotification);
     armButton.setColour(juce::TextButton::buttonColourId,
                         armed ? juce::Colours::orange
                               : getLookAndFeel().findColour(juce::TextButton::buttonColourId));
-    statusLabel.setText(armed ? "Armed - listening..." : "Ready",
+    statusLabel.setText(!armed ? "Ready"
+                        : isFollowing() ? "Armed - following " + triggerSource + "..."
+                                        : "Armed - listening...",
                         juce::dontSendNotification);
 }
 
@@ -649,128 +767,12 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
             preRollValidSamples = juce::jmin(bufferSize, preRollValidSamples + numSamples);
         }
 
-        songDetector.processBuffer(samples, numSamples);
-        songDetector.consumeDetection();   // the level below is what drives recording
-        const bool song = songDetector.isSongActive();
-
-        if (!capturing && song)
-        {
-            // Snapshot the pre-roll, reaching back past it by however long the
-            // detector took to recognise the song, plus this block (already in
-            // the ring) so nothing between detection and the file is lost.
-            // Never reaches past what has been written since arming.
-            capturing = true;
-            overrunReported = false;
-            const int songSoFar = songDetector.getSongStartDelaySamples() + numSamples;
-            const int wantSamples = (int)(currentSampleRate * preRollDuration) + songSoFar;
-            snapshotPreRoll(juce::jmin(wantSamples, preRollValidSamples));
-            preRollPending = preRollPendingSamples > 0;
-            captureSamples = preRollPendingSamples;
-            capturePreRollSamples = juce::jmax(0, preRollPendingSamples - songSoFar);  // audio before the song began
-            captureSongSamples = 0;
-            samplesSinceSong = 0;
-
-            const int generation = ++captureGeneration;
-            const double bufferedSeconds = preRollPendingSamples / currentSampleRate;
-            juce::Component::SafePointer<Track> safeThis(this);
-            juce::MessageManager::callAsync([safeThis, bufferedSeconds, generation]()
-            {
-                if (auto* self = safeThis.getComponent())
-                {
-                    if (self->captureGeneration.load() != generation)
-                        return;   // already ended (or disarmed) - finishCapture reports it
-
-                    self->startRecordingToFile(bufferedSeconds);
-                    self->statusLabel.setText("Song - recording...", juce::dontSendNotification);
-                }
-            });
-        }
-        else if (capturing)
-        {
-            bool wroteToFile = false;
-            {
-                const juce::ScopedLock wl(writerLock);
-                auto* writer = activeWriter.load(std::memory_order_acquire);
-                if (writer != nullptr)
-                {
-                    // Write pending pre-roll first (once file is ready)
-                    if (preRollPending)
-                    {
-                        const float* preData[1] = { orderedPreRollBuffer.getReadPointer(0) };
-                        writer->write(preData, preRollPendingSamples);
-                        preRollPending = false;
-                        preRollPendingSamples = 0;
-                        overrunReported = false;
-                    }
-
-                    const float* channelData[1] = { samples };
-                    writer->write(channelData, numSamples);
-                    wroteToFile = true;
-                }
-            }
-
-            if (!wroteToFile)
-            {
-                // File creation still pending - keep the audio in the bounded ordered
-                // buffer (no allocation on the audio thread). If it fills, we drop
-                // rather than block/allocate.
-                if (preRollPendingSamples + numSamples <= orderedPreRollBuffer.getNumSamples())
-                {
-                    orderedPreRollBuffer.copyFrom(0, preRollPendingSamples, samples, numSamples);
-                    preRollPendingSamples += numSamples;
-                    preRollPending = true;
-                }
-                else if (!overrunReported)
-                {
-                    overrunReported = true;
-                    DBG("Track " + juce::String(channelNumber) + " pre-file buffer full - dropping until writer ready");
-                }
-            }
-
-            captureSamples += numSamples;
-        }
-
-        if (capturing)
-        {
-            if (song)
-            {
-                captureSongSamples += numSamples;
-                samplesSinceSong = 0;
-            }
-            else
-            {
-                samplesSinceSong += numSamples;
-            }
-
-            if (samplesSinceSong >= postRollSamples)
-            {
-                capturing = false;
-                ++captureGeneration;
-                const bool keep = captureSongSamples >= minSongSamples;
-                // The writer never became ready within the post-roll, so the
-                // file is missing its start - don't index a broken file.
-                const bool incomplete = preRollPending;
-                preRollPending = false;
-                preRollPendingSamples = 0;
-
-                const double duration = captureSamples / currentSampleRate;
-                const double songSeconds = captureSongSamples / currentSampleRate;
-                const double preSeconds = capturePreRollSamples / currentSampleRate;
-                juce::Component::SafePointer<Track> safeThis(this);
-                juce::MessageManager::callAsync([safeThis, keep, duration, songSeconds, preSeconds, incomplete]()
-                {
-                    if (auto* self = safeThis.getComponent())
-                        self->finishCapture(keep, duration, songSeconds, preSeconds, incomplete);
-                });
-            }
-        }
-
-        // Live overlay: the song fraction against the mode's threshold, shaded
-        // yellow while a capture is short of min song and green once it will be
-        // kept - so what the box is about to save is visible as it happens.
-        const int detectorStateForDisplay = !capturing ? 0 : (captureSongSamples >= minSongSamples ? 2 : 1);
-        spectrogram.updateDetectorState(songDetector.getFraction(), songDetector.getSongFraction(),
-                                        detectorStateForDisplay);
+        if (Track* lead = leader.load(std::memory_order_acquire))
+            followLeader(*lead, samples, numSamples);
+        else if (isFollowing())
+            loseLeader(samples, numSamples);
+        else
+            followDetector(samples, numSamples);
     }
     // Manual recording mode
     else if (recording)
@@ -786,6 +788,208 @@ void Track::audioDataReceived(int channelNum, const float* samples, int numSampl
     }
 }
 
+//==============================================================================
+// Capture helpers (audio thread, under recordingLock)
+
+void Track::followDetector(const float* samples, int numSamples)
+{
+    songDetector.processBuffer(samples, numSamples);
+    songDetector.consumeDetection();   // the level below is what drives recording
+    const bool song = songDetector.isSongActive();
+
+    if (!capturing && song)
+    {
+        // Reach back past the pre-roll by however long the detector took to
+        // recognise the song, plus this block (already in the ring) so nothing
+        // between detection and the file is lost.
+        const int songSoFar = songDetector.getSongStartDelaySamples() + numSamples;
+        beginCapture((int)(currentSampleRate * preRollDuration) + songSoFar, songSoFar);
+    }
+    else if (capturing)
+    {
+        writeCaptureBlock(samples, numSamples);
+    }
+
+    if (capturing)
+    {
+        if (song)
+        {
+            captureSongSamples += numSamples;
+            samplesSinceSong = 0;
+        }
+        else
+        {
+            samplesSinceSong += numSamples;
+        }
+
+        if (samplesSinceSong >= postRollSamples)
+            postFinish(endCapture(captureSongSamples >= minSongSamples, captureSongSamples / currentSampleRate));
+    }
+
+    // Live overlay: the song fraction against the mode's threshold, shaded
+    // yellow while a capture is short of min song and green once it will be
+    // kept - so what the box is about to save is visible as it happens.
+    const int detectorStateForDisplay = !capturing ? 0 : (captureSongSamples >= minSongSamples ? 2 : 1);
+    spectrogram.updateDetectorState(songDetector.getFraction(), songDetector.getSongFraction(),
+                                    detectorStateForDisplay);
+}
+
+void Track::followLeader(Track& lead, const float* samples, int numSamples)
+{
+    // The leader publishes each capture's id, how much history it started with,
+    // and, once it ends, its verdict - all from the same audio callback, so a
+    // follower lags its leader by at most one block. Mirroring the leader's
+    // snapshot length makes the two files start at the same moment.
+    const int id = lead.publishedCaptureId.load(std::memory_order_acquire);
+
+    if (!capturing && id != followedCaptureId && lead.publishedCapturing.load(std::memory_order_acquire))
+    {
+        followedCaptureId = id;
+        const int snapshot = lead.publishedSnapshotSamples.load(std::memory_order_relaxed) + numSamples;
+        const int leaderPre = lead.publishedPreRollSamples.load(std::memory_order_relaxed);
+        beginCapture(snapshot, snapshot - leaderPre);   // same pre-roll figure as the leader's file
+    }
+    else if (capturing)
+    {
+        writeCaptureBlock(samples, numSamples);
+
+        if (lead.publishedEndedId.load(std::memory_order_acquire) == followedCaptureId)
+            postFinish(endCapture(lead.publishedEndedKept.load(std::memory_order_relaxed),
+                                  lead.publishedEndedSongSeconds.load(std::memory_order_relaxed)));
+    }
+
+    spectrogram.updateDetectorState(0.0f, 0.0f, capturing ? 2 : 0);
+}
+
+void Track::loseLeader(const float* samples, int numSamples)
+{
+    // Following a track that isn't there (removed, renamed away, or not loaded):
+    // finish anything in progress, keeping it, and stay idle rather than fall
+    // back to a detector the user switched off.
+    if (capturing)
+    {
+        writeCaptureBlock(samples, numSamples);
+        postFinish(endCapture(true, 0.0));
+    }
+    spectrogram.updateDetectorState(0.0f, 0.0f, 0);
+}
+
+void Track::beginCapture(int wantSamples, int songSoFarSamples)
+{
+    // Never reaches past what has been written since arming.
+    capturing = true;
+    overrunReported = false;
+    snapshotPreRoll(juce::jmin(wantSamples, preRollValidSamples));
+    preRollPending = preRollPendingSamples > 0;
+    captureSamples = preRollPendingSamples;
+    capturePreRollSamples = juce::jmax(0, preRollPendingSamples - songSoFarSamples);  // audio before the trigger
+    captureSongSamples = 0;
+    samplesSinceSong = 0;
+
+    // For tracks following this one.
+    publishedSnapshotSamples.store(preRollPendingSamples, std::memory_order_relaxed);
+    publishedPreRollSamples.store(capturePreRollSamples, std::memory_order_relaxed);
+    publishedCapturing.store(true, std::memory_order_relaxed);
+    publishedCaptureId.fetch_add(1, std::memory_order_release);
+
+    const int generation = ++captureGeneration;
+    const double bufferedSeconds = preRollPendingSamples / currentSampleRate;
+    const juce::String status = isFollowing() ? "Following " + triggerSource + " - recording..."
+                                              : juce::String("Song - recording...");
+    juce::Component::SafePointer<Track> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, bufferedSeconds, generation, status]()
+    {
+        if (auto* self = safeThis.getComponent())
+        {
+            if (self->captureGeneration.load() != generation)
+                return;   // already ended (or disarmed) - finishCapture reports it
+
+            self->startRecordingToFile(bufferedSeconds);
+            self->statusLabel.setText(status, juce::dontSendNotification);
+        }
+    });
+}
+
+void Track::writeCaptureBlock(const float* samples, int numSamples)
+{
+    bool wroteToFile = false;
+    {
+        const juce::ScopedLock wl(writerLock);
+        auto* writer = activeWriter.load(std::memory_order_acquire);
+        if (writer != nullptr)
+        {
+            // Write pending pre-roll first (once file is ready)
+            if (preRollPending)
+            {
+                const float* preData[1] = { orderedPreRollBuffer.getReadPointer(0) };
+                writer->write(preData, preRollPendingSamples);
+                preRollPending = false;
+                preRollPendingSamples = 0;
+                overrunReported = false;
+            }
+
+            const float* channelData[1] = { samples };
+            writer->write(channelData, numSamples);
+            wroteToFile = true;
+        }
+    }
+
+    if (!wroteToFile)
+    {
+        // File creation still pending - keep the audio in the bounded ordered
+        // buffer (no allocation on the audio thread). If it fills, we drop
+        // rather than block/allocate.
+        if (preRollPendingSamples + numSamples <= orderedPreRollBuffer.getNumSamples())
+        {
+            orderedPreRollBuffer.copyFrom(0, preRollPendingSamples, samples, numSamples);
+            preRollPendingSamples += numSamples;
+            preRollPending = true;
+        }
+        else if (!overrunReported)
+        {
+            overrunReported = true;
+            DBG("Track " + juce::String(channelNumber) + " pre-file buffer full - dropping until writer ready");
+        }
+    }
+
+    captureSamples += numSamples;
+}
+
+Track::CaptureEnd Track::endCapture(bool keep, double songSeconds)
+{
+    capturing = false;
+    ++captureGeneration;
+
+    CaptureEnd e;
+    // The writer never became ready, so the file is missing its start - don't
+    // index a broken file.
+    e.incomplete = preRollPending;
+    e.keep = keep;
+    e.duration = captureSamples / currentSampleRate;
+    e.song = songSeconds;
+    e.pre = capturePreRollSamples / currentSampleRate;
+    preRollPending = false;
+    preRollPendingSamples = 0;
+
+    // Followers mirror the verdict, so a pair of files is kept or dropped together.
+    publishedEndedKept.store(keep && !e.incomplete, std::memory_order_relaxed);
+    publishedEndedSongSeconds.store((float)songSeconds, std::memory_order_relaxed);
+    publishedCapturing.store(false, std::memory_order_relaxed);
+    publishedEndedId.store(publishedCaptureId.load(std::memory_order_relaxed), std::memory_order_release);
+    return e;
+}
+
+void Track::postFinish(const CaptureEnd& e)
+{
+    juce::Component::SafePointer<Track> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, e]()
+    {
+        if (auto* self = safeThis.getComponent())
+            self->finishCapture(e.keep, e.duration, e.song, e.pre, e.incomplete);
+    });
+}
+
+//==============================================================================
 void Track::microphoneStarted(double sampleRate, int blockSize)
 {
     juce::ScopedLock lock(recordingLock);
@@ -812,8 +1016,8 @@ void Track::microphoneStarted(double sampleRate, int blockSize)
 void Track::microphoneStopped()
 {
     bool wasRecording = false;
-    bool endedCapture = false, keep = false;
-    double duration = 0.0, song = 0.0, pre = 0.0;
+    bool endedCapture = false;
+    CaptureEnd ended;
     {
         juce::ScopedLock lock(recordingLock);
         wasRecording = recording;
@@ -821,23 +1025,17 @@ void Track::microphoneStopped()
 
         if (capturing)
         {
-            capturing = false;
-            ++captureGeneration;
+            ended = endCapture(isFollowing() || captureSongSamples >= minSongSamples,
+                               captureSongSamples / currentSampleRate);
             endedCapture = true;
-            keep = captureSongSamples >= minSongSamples && !preRollPending;
-            duration = captureSamples / currentSampleRate;
-            song = captureSongSamples / currentSampleRate;
-            pre = capturePreRollSamples / currentSampleRate;
-            preRollPending = false;
-            preRollPendingSamples = 0;
         }
     }
 
     // Close the file on the message thread so all writer teardown stays serialized there.
-    juce::MessageManager::callAsync([this, wasRecording, endedCapture, keep, duration, song, pre]()
+    juce::MessageManager::callAsync([this, wasRecording, endedCapture, ended]()
     {
         if (endedCapture)
-            finishCapture(keep, duration, song, pre, false);
+            finishCapture(ended.keep, ended.duration, ended.song, ended.pre, ended.incomplete);
         else
             stopRecordingToFile();
 
@@ -862,8 +1060,8 @@ void Track::microphoneError(const juce::String& errorMessage)
         wasActive = recording || armed;
         recording = false;
         armed = false;
-        capturing = false;
-        ++captureGeneration;
+        if (capturing)
+            endCapture(false, 0.0);   // tells followers too; the partial file is left as is
         preRollPending = false;
         preRollPendingSamples = 0;
     }

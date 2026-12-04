@@ -111,8 +111,7 @@ void MainComponent::addTrack()
 {
 	int channelNum = tracks.size();
 	auto* track = new Track(microphone, channelNum);
-	track->onRemoveRequested = [this, track]() { removeTrack(track); };
-	track->onHeightChanged = [this]() { resized(); };
+	wireTrack(track);
 
 	// Seed from the shared detector-defaults template so new boxes start
 	// already-tuned instead of at hardcoded factory defaults.
@@ -122,7 +121,56 @@ void MainComponent::addTrack()
 	track->setRecordingFolder(recordingFolder);
 	tracks.add(track);
 	tracksContainer.addAndMakeVisible(track);
+	refreshTriggers();
 	resized();
+}
+
+void MainComponent::wireTrack(Track* track)
+{
+	track->onRemoveRequested = [this, track]() { removeTrack(track); };
+	track->onHeightChanged = [this]() { resized(); };
+	track->onTriggerSourceChanged = [this]() { refreshTriggers(); };
+	track->onNameChanged = [this, track](const juce::String& oldName)
+	{
+		// Followers name their leader, so a rename carries them along.
+		for (auto* t : tracks)
+			if (t != track && t->getTriggerSource() == oldName && oldName.isNotEmpty())
+				t->setTriggerSource(track->getTrackName());
+		refreshTriggers();
+	};
+}
+
+void MainComponent::refreshTriggers()
+{
+	juce::StringArray names;
+	for (auto* t : tracks)
+		names.add(t->getTrackName());
+
+	for (auto* t : tracks)
+	{
+		juce::StringArray others(names);
+		others.removeString(t->getTrackName());
+		t->setTriggerChoices(others);
+
+		Track* lead = nullptr;
+		if (t->isFollowing())
+			for (auto* candidate : tracks)
+				if (candidate != t && candidate->getTrackName() == t->getTriggerSource())
+				{
+					lead = candidate;
+					break;
+				}
+		t->setLeader(lead);
+	}
+}
+
+void MainComponent::detachFollowersFrom(Track* track)
+{
+	// setLeader() takes each follower's recordingLock, so once this returns no
+	// audio callback is still reading `track` - it can be deleted.
+	for (auto* t : tracks)
+		if (t->getLeader() == track)
+			t->setLeader(nullptr);
 }
 
 void MainComponent::removeTrack(Track* track)
@@ -136,7 +184,9 @@ void MainComponent::removeTrack(Track* track)
 		int index = tracks.indexOf(track);
 		if (index >= 0)
 		{
+			detachFollowersFrom(track);
 			tracks.remove(index); // OwnedArray deletes it (dtor detaches mic listener)
+			refreshTriggers();
 			resized();
 			saveSettings();
 		}
@@ -313,6 +363,8 @@ void MainComponent::saveSettings()
 		trackElement->setAttribute("channelNumber", track->getChannelNumber());
 		trackElement->setAttribute("spectrogramSpeed", track->getSpectrogramSpeed());
 		trackElement->setAttribute("settingsExpanded", track->getSettingsExpanded());
+		if (track->isFollowing())
+			trackElement->setAttribute("triggerSource", track->getTriggerSource());
 		track->getDetectorSettings().writeTo(*trackElement);
 	}
 
@@ -392,6 +444,8 @@ void MainComponent::loadConfig(const juce::File& file)
 	saveSettings();
 	for (auto* track : tracks)
 		track->stopEverything();
+	for (auto* track : tracks)
+		track->setLeader(nullptr);
 	tracks.clear();
 
 	deviceManager.closeAudioDevice();
@@ -458,13 +512,14 @@ void MainComponent::loadSettings()
 
 			// Create track
 			auto* track = new Track(microphone, channelNum);
-			track->onRemoveRequested = [this, track]() { removeTrack(track); };
-			track->onHeightChanged = [this]() { resized(); };
 
-			// Restore settings
+			// Restore settings (callbacks wired afterwards, so setting the trigger
+			// doesn't resolve leaders against a half-loaded list)
 			track->setTrackName(trackElement->getStringAttribute("name", "Track " + juce::String(tracks.size() + 1)));
 			track->setSpectrogramSpeed(trackElement->getIntAttribute("spectrogramSpeed", 2));
 			track->setDetectorSettings(DetectorDefaultsPanel::Values::readFrom(*trackElement));
+			track->setTriggerSource(trackElement->getStringAttribute("triggerSource"));
+			wireTrack(track);
 			track->setSettingsExpanded(trackElement->getBoolAttribute("settingsExpanded", false));
 			track->setRecordingFolder(recordingFolder);
 			track->setSize(760, track->getPreferredHeight());
@@ -473,6 +528,7 @@ void MainComponent::loadSettings()
 			tracksContainer.addAndMakeVisible(track);
 		}
 
+		refreshTriggers();
 		resized();
 		juce::Logger::writeToLog("Loaded " + juce::String(tracks.size()) + " tracks");
 	}
