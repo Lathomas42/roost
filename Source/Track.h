@@ -39,6 +39,13 @@ public:
     void toggleArmed();
     void setArmed(bool shouldArm);   // for "Arm all / Disarm all"
     void stopEverything();           // for "Stop all"
+
+    // Manual trigger: start a recording now on an armed track, exactly as if its
+    // detector had fired (pre-roll in front, followers record too), and hold it
+    // open until switched off. The recording is always kept. Does nothing on a
+    // track that isn't armed or that follows another track.
+    void setManualTrigger(bool on);
+    bool getManualTrigger() const { return manualTrigger.load(); }
     bool isRecording() const { return recording; }
     bool isArmed() const { return armed; }
 
@@ -112,7 +119,7 @@ private:
     // Message thread, once a triggered capture has ended: closes the file, then
     // either indexes it in songs.csv or deletes it for having too little song.
     void finishCapture(bool keep, double durationSeconds, double songSeconds, double preRollSeconds,
-                       bool incomplete);
+                       bool incomplete, bool manual);
     CaptureMode getCaptureMode() const;
     void updateTriggerUi();   // enable/disable detector controls, summary, menu selection
 
@@ -120,13 +127,13 @@ private:
     // decide when a capture starts and ends; the rest is shared by all three.
     struct CaptureEnd
     {
-        bool keep = false, incomplete = false;
+        bool keep = false, incomplete = false, manual = false;
         double duration = 0.0, song = 0.0, pre = 0.0;
     };
     void followDetector(const float* samples, int numSamples);
     void followLeader(Track& lead, const float* samples, int numSamples);
     void loseLeader(const float* samples, int numSamples);
-    void beginCapture(int wantSamples, int songSoFarSamples);  // snapshot pre-roll, open file
+    void beginCapture(int wantSamples, int songSoFarSamples, bool manualStart = false);  // snapshot pre-roll, open file
     void writeCaptureBlock(const float* samples, int numSamples);
     CaptureEnd endCapture(bool keep, double songSeconds);      // also tells followers
     void postFinish(const CaptureEnd& e);                      // finishCapture on the message thread
@@ -147,6 +154,7 @@ private:
     juce::ComboBox spectrogramSpeedSelector;
     juce::TextButton recordButton{ "Record" };
     juce::TextButton armButton{ "Arm" };
+    juce::TextButton triggerButton{ "Trigger" };   // manual trigger, see setManualTrigger()
     juce::TextButton removeButton{ "X" };
     juce::Label channelLabel{ {}, "Channel:" };
     juce::Label statusLabel{ {}, "Ready" };
@@ -209,6 +217,12 @@ private:
     int captureSongSamples = 0;   // of which the detector called song
     int capturePreRollSamples = 0;
     int samplesSinceSong = 0;     // post-roll timer
+
+    // Manual trigger: the button sets manualTrigger; the audio thread treats it
+    // like song for as long as it is on, and keeps any capture it touched.
+    std::atomic<bool> manualTrigger{ false };
+    bool manualWasOn = false;     // audio thread: last block's value, for the release edge
+    bool captureManual = false;   // audio thread: this capture was manually triggered
 
     // Bumped by the audio thread when a capture starts and by every path that
     // ends one. The queued file-open checks it, so a capture that ended before

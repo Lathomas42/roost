@@ -56,6 +56,14 @@ Track::Track(Microphone& mic, int channelNum)
 	armButton.setClickingTogglesState(true);
 	armButton.onClick = [this]() { toggleArmed(); };
 
+	addAndMakeVisible(triggerButton);
+	triggerButton.setClickingTogglesState(true);
+	triggerButton.setEnabled(false);   // until armed
+	triggerButton.setTooltip("Start a recording now, pre-roll included, as if this track had heard song. "
+	                         "Click again to stop. Tracks that follow this one record with it, and the "
+	                         "recording is always kept. The track must be armed.");
+	triggerButton.onClick = [this]() { setManualTrigger(triggerButton.getToggleState()); };
+
 	addAndMakeVisible(removeButton);
 	removeButton.setTooltip("Remove this track");
 	removeButton.onClick = [this]() { if (onRemoveRequested) onRemoveRequested(); };
@@ -225,6 +233,8 @@ void Track::resized()
 	recordButton.setBounds(topRow.removeFromLeft(60));
 	topRow.removeFromLeft(5);
 	armButton.setBounds(topRow.removeFromLeft(50));
+	topRow.removeFromLeft(5);
+	triggerButton.setBounds(topRow.removeFromLeft(65));
 
 	bounds.removeFromTop(5);
 
@@ -359,7 +369,7 @@ void Track::setLeader(Track* newLeader)
     }
 
     if (endedCapture)
-        finishCapture(ended.keep, ended.duration, ended.song, ended.pre, ended.incomplete);
+        finishCapture(ended.keep, ended.duration, ended.song, ended.pre, ended.incomplete, ended.manual);
 
     updateSettingsSummary();
     if (armed)
@@ -400,6 +410,7 @@ void Track::updateTriggerUi()
     // The detector's settings don't apply while following; pre/post-roll don't
     // either, since start and end come from the leader.
     const bool own = !isFollowing();
+    setManualTrigger(getManualTrigger());   // a follower can't be triggered by hand
     for (juce::Component* c : { (juce::Component*)&captureModeSelector, (juce::Component*)&ratioSlider,
                                 (juce::Component*)&snrMarginSlider, (juce::Component*)&minSongSlider,
                                 (juce::Component*)&preRollSlider, (juce::Component*)&postRollSlider })
@@ -541,7 +552,7 @@ void Track::updateSettingsSummary()
 }
 
 void Track::finishCapture(bool keep, double durationSeconds, double songSeconds, double preRollSeconds,
-                          bool incomplete)
+                          bool incomplete, bool manual)
 {
     stopRecordingToFile(); // blocking flush, so the file is complete before it is indexed or deleted
 
@@ -566,6 +577,7 @@ void Track::finishCapture(bool keep, double durationSeconds, double songSeconds,
             const auto s = getDetectorSettings();
             // A follower's song_s is its leader's, and its mode names the leader.
             const juce::String mode = isFollowing() ? "follows " + triggerSource
+                                    : manual ? juce::String("manual")
                                     : (s.captureMode == CaptureMode::Song ? "song" : "song+calls");
             out << file.getRelativePathFrom(dayFolder).replaceCharacter('\\', '/') << ','
                 << captureStartTime.formatted("%Y-%m-%d %H:%M:%S")
@@ -687,6 +699,7 @@ void Track::setArmed(bool shouldArm)
             preRollPending = false;
             preRollPendingSamples = 0;
             overrunReported = false;
+            manualWasOn = false;
 
             recreatePreRollBuffers();
             songDetector.clear();
@@ -696,7 +709,7 @@ void Track::setArmed(bool shouldArm)
             // Disarming mid-capture keeps what was recorded if it qualifies, the
             // same as if the post-roll had run out. A follower has no verdict of
             // its own yet, so it keeps what it has.
-            ended = endCapture(isFollowing() || captureSongSamples >= minSongSamples,
+            ended = endCapture(isFollowing() || captureManual || captureSongSamples >= minSongSamples,
                                captureSongSamples / currentSampleRate);
             endedCapture = true;
         }
@@ -705,7 +718,9 @@ void Track::setArmed(bool shouldArm)
     // Synchronously, not via callAsync: toggleRecording() disarms and then opens
     // its own writer, which a late finishCapture would close.
     if (endedCapture)
-        finishCapture(ended.keep, ended.duration, ended.song, ended.pre, ended.incomplete);
+        finishCapture(ended.keep, ended.duration, ended.song, ended.pre, ended.incomplete, ended.manual);
+
+    setManualTrigger(false);   // arming starts clean; disarming ended any manual recording above
 
     // UI (called on the message thread)
     armButton.setToggleState(armed, juce::dontSendNotification);
@@ -716,6 +731,19 @@ void Track::setArmed(bool shouldArm)
                         : isFollowing() ? "Armed - following " + triggerSource + "..."
                                         : "Armed - listening...",
                         juce::dontSendNotification);
+}
+
+void Track::setManualTrigger(bool on)
+{
+    // Only an armed track on its own detector can be triggered: a follower's
+    // recordings belong to its leader.
+    on = on && armed && !isFollowing();
+    manualTrigger.store(on, std::memory_order_relaxed);
+
+    triggerButton.setToggleState(on, juce::dontSendNotification);
+    triggerButton.setButtonText(on ? "Stop" : "Trigger");
+    triggerButton.setColour(juce::TextButton::buttonOnColourId, juce::Colours::red);
+    triggerButton.setEnabled(armed && !isFollowing());
 }
 
 void Track::stopEverything()
@@ -797,13 +825,20 @@ void Track::followDetector(const float* samples, int numSamples)
     songDetector.consumeDetection();   // the level below is what drives recording
     const bool song = songDetector.isSongActive();
 
-    if (!capturing && song)
+    // The Trigger button holds a capture open exactly like song does, with two
+    // differences: it starts at once (nothing to back-date), and a capture it
+    // touched is always kept, whatever the detector heard.
+    const bool manual = manualTrigger.load(std::memory_order_relaxed);
+    const bool manualReleased = manualWasOn && !manual;
+    manualWasOn = manual;
+
+    if (!capturing && (song || manual))
     {
         // Reach back past the pre-roll by however long the detector took to
         // recognise the song, plus this block (already in the ring) so nothing
         // between detection and the file is lost.
-        const int songSoFar = songDetector.getSongStartDelaySamples() + numSamples;
-        beginCapture((int)(currentSampleRate * preRollDuration) + songSoFar, songSoFar);
+        const int songSoFar = (song ? songDetector.getSongStartDelaySamples() : 0) + numSamples;
+        beginCapture((int)(currentSampleRate * preRollDuration) + songSoFar, songSoFar, manual && !song);
     }
     else if (capturing)
     {
@@ -812,24 +847,29 @@ void Track::followDetector(const float* samples, int numSamples)
 
     if (capturing)
     {
+        if (manual)
+            captureManual = true;
         if (song)
-        {
             captureSongSamples += numSamples;
-            samplesSinceSong = 0;
-        }
-        else
-        {
-            samplesSinceSong += numSamples;
-        }
 
-        if (samplesSinceSong >= postRollSamples)
-            postFinish(endCapture(captureSongSamples >= minSongSamples, captureSongSamples / currentSampleRate));
+        if (song || manual)
+            samplesSinceSong = 0;
+        else
+            samplesSinceSong += numSamples;
+
+        // Releasing the button ends the recording there and then (unless the
+        // bird is singing, in which case it carries on as a normal capture and
+        // runs out its post-roll).
+        if (samplesSinceSong >= postRollSamples || (manualReleased && !song))
+            postFinish(endCapture(captureManual || captureSongSamples >= minSongSamples,
+                                  captureSongSamples / currentSampleRate));
     }
 
     // Live overlay: the song fraction against the mode's threshold, shaded
     // yellow while a capture is short of min song and green once it will be
     // kept - so what the box is about to save is visible as it happens.
-    const int detectorStateForDisplay = !capturing ? 0 : (captureSongSamples >= minSongSamples ? 2 : 1);
+    const int detectorStateForDisplay = !capturing ? 0
+                                        : (captureManual || captureSongSamples >= minSongSamples ? 2 : 1);
     spectrogram.updateDetectorState(songDetector.getFraction(), songDetector.getSongFraction(),
                                     detectorStateForDisplay);
 }
@@ -874,10 +914,11 @@ void Track::loseLeader(const float* samples, int numSamples)
     spectrogram.updateDetectorState(0.0f, 0.0f, 0);
 }
 
-void Track::beginCapture(int wantSamples, int songSoFarSamples)
+void Track::beginCapture(int wantSamples, int songSoFarSamples, bool manualStart)
 {
     // Never reaches past what has been written since arming.
     capturing = true;
+    captureManual = manualStart;
     overrunReported = false;
     snapshotPreRoll(juce::jmin(wantSamples, preRollValidSamples));
     preRollPending = preRollPendingSamples > 0;
@@ -895,6 +936,7 @@ void Track::beginCapture(int wantSamples, int songSoFarSamples)
     const int generation = ++captureGeneration;
     const double bufferedSeconds = preRollPendingSamples / currentSampleRate;
     const juce::String status = isFollowing() ? "Following " + triggerSource + " - recording..."
+                                : manualStart ? juce::String("Manual trigger - recording...")
                                               : juce::String("Song - recording...");
     juce::Component::SafePointer<Track> safeThis(this);
     juce::MessageManager::callAsync([safeThis, bufferedSeconds, generation, status]()
@@ -964,6 +1006,7 @@ Track::CaptureEnd Track::endCapture(bool keep, double songSeconds)
     // The writer never became ready, so the file is missing its start - don't
     // index a broken file.
     e.incomplete = preRollPending;
+    e.manual = captureManual;
     e.keep = keep;
     e.duration = captureSamples / currentSampleRate;
     e.song = songSeconds;
@@ -985,7 +1028,7 @@ void Track::postFinish(const CaptureEnd& e)
     juce::MessageManager::callAsync([safeThis, e]()
     {
         if (auto* self = safeThis.getComponent())
-            self->finishCapture(e.keep, e.duration, e.song, e.pre, e.incomplete);
+            self->finishCapture(e.keep, e.duration, e.song, e.pre, e.incomplete, e.manual);
     });
 }
 
@@ -1025,7 +1068,7 @@ void Track::microphoneStopped()
 
         if (capturing)
         {
-            ended = endCapture(isFollowing() || captureSongSamples >= minSongSamples,
+            ended = endCapture(isFollowing() || captureManual || captureSongSamples >= minSongSamples,
                                captureSongSamples / currentSampleRate);
             endedCapture = true;
         }
@@ -1035,7 +1078,7 @@ void Track::microphoneStopped()
     juce::MessageManager::callAsync([this, wasRecording, endedCapture, ended]()
     {
         if (endedCapture)
-            finishCapture(ended.keep, ended.duration, ended.song, ended.pre, ended.incomplete);
+            finishCapture(ended.keep, ended.duration, ended.song, ended.pre, ended.incomplete, ended.manual);
         else
             stopRecordingToFile();
 
@@ -1078,6 +1121,7 @@ void Track::microphoneError(const juce::String& errorMessage)
                                    getLookAndFeel().findColour(juce::TextButton::buttonColourId));
 
             armButton.setToggleState(false, juce::dontSendNotification);
+            setManualTrigger(false);
             armButton.setColour(juce::TextButton::buttonColourId,
                                getLookAndFeel().findColour(juce::TextButton::buttonColourId));
 
